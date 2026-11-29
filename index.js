@@ -3068,8 +3068,13 @@ function dropDeleted(name) {
     // the chat of the open character or group; any chat of that name when it is not known
     const gone = data.chats.filter(c => c.chatId === id && (!ent || c.key.startsWith(ent)));
     const drop = gone.length ? gone : data.chats.filter(c => c.chatId === id);
-    if (!drop.length) return;
-    const keys = new Set(drop.map(c => c.key));
+    dropKeys(drop.map(c => c.key));
+}
+
+/** Take these chats off the list (and the saved copy) now. */
+function dropKeys(list) {
+    const keys = new Set(list.filter(k => data.byKey.has(k)));
+    if (!keys.size) return;
     setChats(data.chats.filter(c => !keys.has(c.key)));
     saveCache(keys);
     if (ui.root) ui.render();
@@ -3087,7 +3092,13 @@ function wireEvents() {
     for (const ev of [E.CHAT_DELETED, E.GROUP_CHAT_DELETED].filter(Boolean)) eventSource.on(ev, name => { dropDeleted(name); staleSoon(); });
     for (const ev of [E.CHAT_CREATED, E.GROUP_CHAT_CREATED].filter(Boolean)) eventSource.on(ev, () => staleSoon());
     if (E.APP_READY) eventSource.on(E.APP_READY, () => { appReady = true; addWandItem(); renderTopbar(); });
-    document.addEventListener('chatautobackup:synced', () => staleSoon(300, { background: true }));
+    // Chat Auto Backup synced. Chats it deleted here (deleted on another device) come named in
+    // `removed`: a quick refresh asks only for recently changed files, so it would keep them.
+    document.addEventListener('chatautobackup:synced', ev => {
+        const removed = ev?.detail?.removed;
+        if (Array.isArray(removed) && removed.length) dropKeys(removed.map(r => String(r?.key ?? r)));
+        staleSoon(300, { background: true });
+    });
     // Keep the Sync button's state live while the panel is open.
     setInterval(() => { if (ui.root) ui.renderSync(); }, 2000);
     // Back in the app after a while: recount unread for the launcher badge.
