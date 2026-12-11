@@ -64,6 +64,15 @@ function pumpCovers() {
     }
 }
 
+/** Every pixel of the canvas fully covered (a JPEG would turn see-through parts black). */
+function opaque(g, w, h) {
+    try {
+        const px = g.getImageData(0, 0, w, h).data;
+        for (let i = 3; i < px.length; i += 4) if (px[i] < 255) return false;
+        return true;
+    } catch { return false; }
+}
+
 async function scaledCover(url, w, h) {
     const key = `${url}|${w}|${h}`;
     if (coverCache.has(key)) return coverCache.get(key);
@@ -82,7 +91,13 @@ async function scaledCover(url, w, h) {
             const g = c.getContext('2d');
             g.imageSmoothingQuality = 'high';
             g.drawImage(big, 0, 0, c.width, c.height);
-            const blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.9));
+            let blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.9));
+            // WebKit (every iPhone browser, TauriTavern) cannot write WebP and hands back a PNG,
+            // around ten times bigger: a few hundred kept copies came to ~100 MB of memory.
+            // A picture with no see-through part is kept as a JPEG instead.
+            if (blob && blob.type !== 'image/webp' && opaque(g, c.width, c.height)) {
+                blob = (await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88))) || blob;
+            }
             c.width = c.height = 0;
             if (blob) out = URL.createObjectURL(blob);
         }
@@ -489,8 +504,8 @@ export const galleryUi = {
                 ${step(-1, prev)}${step(1, next)}`;
         return `<div class="cb_card" data-cardpage="${esc(card.id)}">
             <div class="cb_hero">
-                <img class="cb_herobg" src="${esc(m.full || m.collage?.[0]?.full || m.thumb || '')}" alt="" aria-hidden="true" decoding="async">
-                <button class="cb_heroimg" data-zoom="1" title="ดูรูปเต็ม" aria-label="ดูรูปเต็ม">${this.coverHtml(m, false)}</button>
+                <img class="cb_herobg" src="${esc(m.thumb || m.collage?.[0]?.thumb || m.full || '')}" alt="" aria-hidden="true" decoding="async">
+                <button class="cb_heroimg" data-zoom="1" title="ดูรูปเต็ม" aria-label="ดูรูปเต็ม">${this.coverHtml(m)}</button>
                 <div class="cb_heroinfo">
                     <h3>${m.fav ? '<i class="fa-solid fa-star cb_favstar" title="ตัวละครโปรด"></i>' : ''}${esc(card.name)}</h3>
                     <div class="cb_herosub">
@@ -522,6 +537,18 @@ export const galleryUi = {
         </div>`;
     },
 
+    /**
+     * The card page's big cover, drawn after cardHtml. The picture comes scaled to the cover's size
+     * (as in the grid) and the full PNG is let go: a full picture per card page, kept decoded while
+     * swiping from card to card, ran TauriTavern out of memory. The zoom still shows the full one.
+     */
+    showHero() {
+        const hero = this.root?.querySelector('.cb_heroimg');
+        if (!hero) return;
+        for (const t of hero.querySelectorAll('img.cb_thumb[data-src]:not([src])')) t.src = t.dataset.src;
+        for (const img of hero.querySelectorAll('img.cb_full')) showCover(img);
+    },
+
     /** Show "อ่านต่อ" only when the note is longer than its folded height. */
     fitNote() {
         const box = this.root?.querySelector('.cb_cnote');
@@ -543,6 +570,9 @@ export const galleryUi = {
             for (const x of es) {
                 if (x.isIntersecting) {
                     for (const t of x.target.querySelectorAll('img.cb_thumb[data-src]:not([src])')) t.src = t.dataset.src;
+                } else {
+                    // the small blurred picture goes too: one per card ever scrolled past added up
+                    for (const t of x.target.querySelectorAll('img.cb_thumb[data-src][src]')) t.removeAttribute('src');
                 }
                 for (const img of x.target.querySelectorAll('img.cb_full')) {
                     if (x.isIntersecting) showCover(img); else dropCover(img);
