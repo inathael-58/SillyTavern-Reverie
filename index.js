@@ -772,6 +772,7 @@ Object.assign(ui, {
         list.replaceChildren();
         if (card) {
             list.innerHTML = this.cardHtml(card);
+            this.showHero();
             if (this.entries.length) this.more();
             this.fitNote();
         } else if (gallery) {

@@ -1800,12 +1800,15 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 
 /* แสงวาบ: a band of light sweeps across once */
 [data-hover="glint"] :is(.cb_tile, .cb_heroimg)::after {
-    opacity: 1;
+    /* drawn only while it runs: a blending layer on every card of a long gallery all the time cost
+       memory for nothing (the band sits on the clear part of the gradient at both ends anyway) */
+    opacity: 0;
     background: linear-gradient(115deg, transparent 34%, rgba(255, 255, 255, 0.07) 42%, rgba(255, 255, 255, 0.4) 48%, rgba(255, 255, 255, 0.1) 53%, transparent 62%) no-repeat;
     background-size: 300% 100%;
     background-position: 100% 0;
     mix-blend-mode: screen;
 }
+[data-hover="glint"] :is(.cb_tile, .cb_heroimg):is(.rv_live, .rv_play, [data-gyro])::after { opacity: 1; }
 [data-hover="glint"] :is(.cb_tile, .cb_heroimg).rv_live::after { background-position: 0 0; transition: background-position 1.05s cubic-bezier(0.45, 0.05, 0.3, 1); }
 [data-hover="glint"] :is(.cb_tile, .cb_heroimg).rv_play::after { animation: rv_glint 1.05s cubic-bezier(0.45, 0.05, 0.3, 1); }
 
@@ -1977,6 +1980,16 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     #cb_topbar .cb_launch_badge { --cb-on-accent: rgb(from var(--SmartThemeBlurTintColor, #222) r g b / 1); }
 }
 body.no-blur .cb_root :is(.cb_panel, .cb_section) { background: var(--cb-solid); }
+
+/* A blur behind a surface that is already opaque shows nothing and still costs a full-screen
+   blur of what is underneath (memory on iPhone / TauriTavern): menus and sheets paint --cb-solid,
+   which is opaque wherever relative colour works, and the panel is opaque with the palette or the
+   dark scheme. */
+@supports (color: rgb(from red r g b / 1)) {
+    .cb_root :is(.cb_menu, .cb_sheet) { backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+html.cbp-pal .cb_root:not([data-scheme]) .cb_panel,
+.cb_root[data-scheme="dark"] .cb_panel { backdrop-filter: none; -webkit-backdrop-filter: none; }
 
 /* ================================================================ Reverie 2.0: library + card editor */
 
