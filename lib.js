@@ -772,3 +772,75 @@ export function mergeChats(cached, fresh, complete = false) {
     const seen = new Set(fresh.map(c => c.key));
     return [...fresh, ...cached.filter(c => !seen.has(c.key))];
 }
+
+// ---------------------------------------------------------------- blurred hero background
+
+/**
+ * Separable multi-pass box blur (approximates Gaussian blur) + saturation boost on an RGBA
+ * pixel buffer in place. Used on a tiny offscreen canvas (~48×72) for the card page's blurred
+ * background, so it stays soft and light even where WebKit drops CSS filter:blur() or ignores it.
+ */
+export function blurPixels(rgba, w, h, { radius = 4, passes = 3, sat = 1.35 } = {}) {
+    const n = w * h;
+    if (!rgba || w <= 0 || h <= 0 || rgba.length < n * 4) return rgba;
+    const r = Math.max(0, Math.floor(radius));
+    if (r > 0 && passes > 0) {
+        const tmp = new Uint8ClampedArray(n * 4);
+        const span = r * 2 + 1;
+        for (let p = 0; p < passes; p++) {
+            // horizontal pass: rgba → tmp
+            for (let y = 0; y < h; y++) {
+                const row = y * w;
+                let sr = 0, sg = 0, sb = 0;
+                for (let k = -r; k <= r; k++) {
+                    const idx = (row + Math.min(w - 1, Math.max(0, k))) * 4;
+                    sr += rgba[idx]; sg += rgba[idx + 1]; sb += rgba[idx + 2];
+                }
+                for (let x = 0; x < w; x++) {
+                    const dst = (row + x) * 4;
+                    tmp[dst] = Math.round(sr / span);
+                    tmp[dst + 1] = Math.round(sg / span);
+                    tmp[dst + 2] = Math.round(sb / span);
+                    tmp[dst + 3] = 255;
+                    const sub = (row + Math.max(0, x - r)) * 4;
+                    const add = (row + Math.min(w - 1, x + r + 1)) * 4;
+                    sr += rgba[add] - rgba[sub];
+                    sg += rgba[add + 1] - rgba[sub + 1];
+                    sb += rgba[add + 2] - rgba[sub + 2];
+                }
+            }
+            // vertical pass: tmp → rgba
+            for (let x = 0; x < w; x++) {
+                let sr = 0, sg = 0, sb = 0;
+                for (let k = -r; k <= r; k++) {
+                    const idx = (Math.min(h - 1, Math.max(0, k)) * w + x) * 4;
+                    sr += tmp[idx]; sg += tmp[idx + 1]; sb += tmp[idx + 2];
+                }
+                for (let y = 0; y < h; y++) {
+                    const dst = (y * w + x) * 4;
+                    rgba[dst] = Math.round(sr / span);
+                    rgba[dst + 1] = Math.round(sg / span);
+                    rgba[dst + 2] = Math.round(sb / span);
+                    rgba[dst + 3] = 255;
+                    const sub = (Math.max(0, y - r) * w + x) * 4;
+                    const add = (Math.min(h - 1, y + r + 1) * w + x) * 4;
+                    sr += tmp[add] - tmp[sub];
+                    sg += tmp[add + 1] - tmp[sub + 1];
+                    sb += tmp[add + 2] - tmp[sub + 2];
+                }
+            }
+        }
+    }
+    if (sat !== 1) {
+        for (let i = 0; i < n * 4; i += 4) {
+            const rv = rgba[i], gv = rgba[i + 1], bv = rgba[i + 2];
+            const lum = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv;
+            rgba[i] = Math.min(255, Math.max(0, Math.round(lum + (rv - lum) * sat)));
+            rgba[i + 1] = Math.min(255, Math.max(0, Math.round(lum + (gv - lum) * sat)));
+            rgba[i + 2] = Math.min(255, Math.max(0, Math.round(lum + (bv - lum) * sat)));
+            rgba[i + 3] = 255;
+        }
+    }
+    return rgba;
+}
+

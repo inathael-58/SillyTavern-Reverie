@@ -1515,20 +1515,30 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     padding: 24px 18px 18px;
     text-align: center;
 }
+.cb_herobgwrap {
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    overflow: hidden;
+    /* fades out toward the bottom instead of ending at the hero's edge (see .cb_hero::after);
+       kept on the wrapper so WebKit never combines mask-image + filter on the same element */
+    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 220px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 220px), transparent 100%);
+}
 .cb_herobg {
     position: absolute;
     inset: -40px;
     width: calc(100% + 80px);
     height: calc(100% + 80px);
     object-fit: cover;
-    filter: blur(36px) saturate(1.35);
-    opacity: 0.55;
-    z-index: -2;
+    opacity: 0;
+    transition: opacity 0.22s ease;
     pointer-events: none;
-    /* fades out toward the bottom instead of ending at the hero's edge (see .cb_hero::after) */
-    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 260px), transparent calc(100% - 40px));
-    mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 260px), transparent calc(100% - 40px));
 }
+.cb_herobg.cb_herobg_ready { opacity: 0.55; }
+/* fallback only when canvas pre-blur cannot read pixels (cross-origin cover) */
+.cb_herobg.cb_herobg_css { filter: blur(36px) saturate(1.35); }
 .cb_hero::after {
     content: '';
     position: absolute;
@@ -1542,6 +1552,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 200px), transparent 100%);
     mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 200px), transparent 100%);
 }
+.cb_hero.rv_noherobg::after { display: none; }
 .cb_heroimg {
     position: relative;
     flex: none;
@@ -1905,7 +1916,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 .cb_selecting .cb_tile:is(.rv_live, .rv_play) { transform: none !important; }
 
 @media (prefers-reduced-motion: reduce) {
-    .cb_tile, .cb_card, .cb_heroimg, .cb_full, .cb_lightbox, .cb_lbimgs img { animation: none !important; transition: none !important; }
+    .cb_tile, .cb_card, .cb_heroimg, .cb_herobg, .cb_full, .cb_lightbox, .cb_lbimgs img { animation: none !important; transition: none !important; }
     .cb_tile::before, .cb_tile::after, .cb_heroimg::before, .cb_heroimg::after { display: none; }
     .cb_tile.rv_live, .cb_heroimg.rv_live { transform: none !important; }
     .cb_tile.rv_live .cb_cover, .cb_heroimg.rv_live > img, .cb_heroimg.rv_live .cb_tcollage { filter: none !important; }

@@ -2768,6 +2768,7 @@ function renderSettingsPanel() {
                 <label class="checkbox_label"><input type="checkbox" id="cb_set_fxscroll"> เล่นเอฟเฟกต์ตอนการ์ดเลื่อนเข้ามาในจอ (แกลเลอรี ใบละครั้ง)</label>
                 <label class="checkbox_label"><input type="checkbox" id="cb_set_fxgyro"> เอียงมือถือ/ไอแพดแล้วแสงบนรูปใหญ่ขยับตาม</label>
                 <small class="cb_sethint">เอียงเครื่อง: ใช้ได้ทุกแบบในหน้าการ์ด เหมือนถือการ์ดสะสมเอียงรับแสง · iPhone/iPad จะถามขออนุญาตใช้เซนเซอร์ตอนติ๊ก</small>
+                <label class="checkbox_label"><input type="checkbox" id="cb_set_heroblur"> เบลอพื้นหลังหน้าการ์ด (ปิดเพื่อใช้พื้นเรียบ ประหยัดแรม)</label>
                 <div class="cb_setrow">
                     <span>การ์ดต่อหน้า</span>
                     <select id="cb_set_pagecards" class="text_pole">${PAGE_SIZES.cards.map(n => `<option value="${n}">${n || 'ทั้งหมด'}</option>`).join('')}</select>
@@ -2841,6 +2842,8 @@ function renderSettingsPanel() {
         saveSettings();
         syncGyro();
     });
+    $('cb_set_heroblur').checked = !!s.heroBgBlur;
+    $('cb_set_heroblur').addEventListener('change', e => { s.heroBgBlur = e.target.checked; saveSettings(); if (ui.root) ui.render(); });
     $('cb_set_pagecards').value = String(s.pageCards);
     $('cb_set_pagechats').value = String(s.pageChats);
     $('cb_set_pagecards').addEventListener('change', e => setPageSize('cards', Number(e.target.value)));
