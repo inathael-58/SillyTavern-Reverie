@@ -303,3 +303,29 @@ test('Card button: tap and hold follow the chosen mode', async () => {
     assert.equal(a('tap', 'tap', true), 'st');
     assert.equal(a('hold', 'hold', true), 'reverie');
 });
+
+test('buildCards and buildEntries multi-word search across name, extraText and chat preview', async () => {
+    const { buildCards } = await import('../lib.js');
+    const chats = [
+        mk('c1', { entity: 'a.png', entityName: 'Alice', preview: 'rainy harbour', last: 20 }),
+        mk('c2', { key: 'c:b.png:c2', entity: 'b.png', entityName: 'Bob', preview: 'sunny garden', last: 10 }),
+    ];
+    const entities = [
+        { id: 'character|a.png', type: 'character', entity: 'a.png', name: 'Alice', fav: false, added: 1, tags: ['noir'] },
+        { id: 'character|b.png', type: 'character', entity: 'b.png', name: 'Bob', fav: false, added: 1, tags: ['cozy'] },
+        { id: 'character|c.png', type: 'character', entity: 'c.png', name: 'Clara', fav: false, added: 1, tags: ['noir'] },
+    ];
+    const extra = id => ({ 'character|a.png': 'noir\nKitima', 'character|b.png': 'cozy', 'character|c.png': 'noir' }[id] || '');
+    // matches via name + extraText alone (including a card without chats)
+    const byTag = buildCards(chats, { query: 'noir clara', entities, extraText: extra });
+    assert.deepEqual(byTag.map(x => x.id), ['character|c.png']);
+    // matches when one word is in the card name and the second is in a chat preview
+    const cross = buildCards(chats, { query: 'alice harbour', entities, extraText: extra });
+    assert.deepEqual(cross.map(x => x.id), ['character|a.png']);
+    // buildEntries multi-word search + pinned separation
+    const entries = buildEntries(chats, { query: 'bob garden', pins: { 'c:b.png:c2': 1 } });
+    assert.deepEqual(entries.filter(e => e.kind === 'chat').map(e => e.chat.key), ['c:b.png:c2']);
+    const all = buildEntries(chats, { pins: { 'c:b.png:c2': 1 } });
+    assert.deepEqual(all.filter(e => e.kind === 'chat').map(e => e.chat.key), ['c:b.png:c2', 'c:a.png:c1']);
+});
+
