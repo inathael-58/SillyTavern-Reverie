@@ -5,7 +5,7 @@
 import { isAvatarUrl, withVersion, versionOf } from './lib.js';
 
 export const MODULE = 'chat_browser';
-export const VERSION = '2.9.5'; // keep in sync with manifest.json
+export const VERSION = '2.9.6'; // keep in sync with manifest.json
 export const LOG = '[Reverie]';
 export const BASE_URL = new URL('.', import.meta.url);
 export const CACHE_KEY = 'cb_cache_v1';
@@ -39,14 +39,17 @@ export const DEFAULTS = Object.freeze({
 
 export const ctx = () => SillyTavern.getContext();
 
+const settingsReady = new WeakSet();
 export function settings() {
     const ext = ctx().extensionSettings;
-    if (!ext[MODULE]) ext[MODULE] = {};
-    const s = ext[MODULE];
+    let s = ext[MODULE];
+    if (s && settingsReady.has(s)) return s;
+    if (!s) s = ext[MODULE] = {};
     for (const [k, v] of Object.entries(DEFAULTS)) {
         if (s[k] === undefined) s[k] = Array.isArray(v) ? [...v] : (v && typeof v === 'object') ? { ...v } : v;
     }
     if (!Array.isArray(s.galleryTags)) s.galleryTags = [];
+    settingsReady.add(s);
     return s;
 }
 export const saveSettings = () => ctx().saveSettingsDebounced();
@@ -165,9 +168,70 @@ export async function st() {
 
 // ---------------------------------------------------------------- entities
 
-export function charOf(avatar) { return (ctx().characters || []).find(c => c.avatar === avatar); }
-export function charIndex(avatar) { return (ctx().characters || []).findIndex(c => c.avatar === avatar); }
-export function groupOf(id) { return (ctx().groups || []).find(g => String(g.id) === String(id)); }
+// O(1) index caches over SillyTavern's character and group arrays; every lookup verifies the slot
+// still matches, so in-place swaps or reloads never return a stale object.
+let charIdxCache = { list: null, len: -1, map: new Map() };
+let groupIdxCache = { list: null, len: -1, map: new Map() };
+let renderPass = 0;
+let personaConnCache = { pass: -1, map: null };
+
+/** Bump per-render lookup caches (persona connections, etc.) at the start of each ui.render(). */
+export function beginRenderPass() {
+    renderPass++;
+}
+
+function charIdxMap() {
+    const list = ctx().characters || [];
+    if (charIdxCache.list !== list || charIdxCache.len !== list.length) {
+        const map = new Map();
+        for (let i = 0; i < list.length; i++) {
+            const a = list[i]?.avatar;
+            if (a && !map.has(a)) map.set(a, i);
+        }
+        charIdxCache = { list, len: list.length, map };
+    }
+    return charIdxCache;
+}
+
+function groupIdxMap() {
+    const list = ctx().groups || [];
+    if (groupIdxCache.list !== list || groupIdxCache.len !== list.length) {
+        const map = new Map();
+        for (let i = 0; i < list.length; i++) {
+            const g = list[i];
+            if (g?.id != null) {
+                const id = String(g.id);
+                if (!map.has(id)) map.set(id, i);
+            }
+        }
+        groupIdxCache = { list, len: list.length, map };
+    }
+    return groupIdxCache;
+}
+
+export function charIndex(avatar) {
+    if (!avatar) return -1;
+    const { list, map } = charIdxMap();
+    const i = map.get(avatar);
+    if (i !== undefined && list[i]?.avatar === avatar) return i;
+    const found = list.findIndex(c => c?.avatar === avatar);
+    if (found >= 0) map.set(avatar, found);
+    return found;
+}
+export function charOf(avatar) {
+    const i = charIndex(avatar);
+    return i >= 0 ? (ctx().characters || [])[i] : undefined;
+}
+export function groupOf(id) {
+    if (id == null) return undefined;
+    const key = String(id);
+    const { list, map } = groupIdxMap();
+    const i = map.get(key);
+    if (i !== undefined && list[i] && String(list[i].id) === key) return list[i];
+    const found = list.findIndex(g => g && String(g.id) === key);
+    if (found >= 0) { map.set(key, found); return list[found]; }
+    return undefined;
+}
 
 export function thumb(type, file) {
     let url;
@@ -193,6 +257,8 @@ function versionImg(img) {
     if (!avatarVersions.size || img.tagName !== 'IMG') return;
     const src = img.getAttribute('src');
     if (!src || src.startsWith('data:') || src.startsWith('blob:')) return;
+    // fast check before constructing URL objects on every unrelated <img> added in SillyTavern
+    if (!src.includes('/thumbnail') && !src.includes('/characters/')) return;
     for (const [avatar, v] of avatarVersions) {
         if (isAvatarUrl(src, avatar, location.href)) {
             if (versionOf(src) !== String(v)) img.setAttribute('src', withVersion(src, v));
@@ -231,16 +297,27 @@ export function personaName(id) {
     return ctx().powerUserSettings?.personas?.[id] || String(id ?? '').replace(/\.(png|webp|jpe?g)$/i, '');
 }
 
+function personaConnections() {
+    if (personaConnCache.pass === renderPass && personaConnCache.map) return personaConnCache.map;
+    const map = new Map();
+    const descs = ctx().powerUserSettings?.persona_descriptions || {};
+    for (const [id, d] of Object.entries(descs)) {
+        if (!Array.isArray(d?.connections)) continue;
+        for (const x of d.connections) {
+            if (!x?.id || !x.type) continue;
+            const k = `${x.type}|${x.id}`;
+            if (!map.has(k)) map.set(k, id);
+        }
+    }
+    personaConnCache = { pass: renderPass, map };
+    return map;
+}
+
 /** The persona a chat is tied to: locked to the chat, or else connected to its character/group. */
 export function personaOf(c) {
     if (c.persona) return { id: c.persona, name: personaName(c.persona), locked: true };
-    const descs = ctx().powerUserSettings?.persona_descriptions || {};
-    for (const [id, d] of Object.entries(descs)) {
-        if (d?.connections?.some(x => x?.id === c.entity && (x.type === (c.type === 'group' ? 'group' : 'character')))) {
-            return { id, name: personaName(id), locked: false };
-        }
-    }
-    return null;
+    const id = personaConnections().get(`${c.type === 'group' ? 'group' : 'character'}|${c.entity}`);
+    return id ? { id, name: personaName(id), locked: false } : null;
 }
 
 export function currentKey() {

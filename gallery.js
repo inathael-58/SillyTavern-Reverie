@@ -5,7 +5,7 @@
 
 import { ctx, settings, saveSettings, esc, toast, errText, st, charOf, charIndex, groupOf, thumb, currentKey, isGenerating, data, ui, app, sheet, fullAvatar, chatsUnknown } from './core.js';
 import { addedAt, fullTime, noteText, relTime, tagCounts } from './lib.js';
-import { askGyro, playCardPage } from './fx.js';
+import { askGyro, playCardPage, watchTilesFx } from './fx.js';
 
 // ---------------------------------------------------------------- gallery cards
 
@@ -17,12 +17,52 @@ import { askGyro, playCardPage } from './fx.js';
 // even where a desktop browser copes. So the gallery decodes a few at a time, keeps a
 // copy scaled to the tile, and lets the big picture go.
 
+export const GALLERY_CHUNK = 48; // tiles rendered at a time when a page has many cards
 const COVER_JOBS = 3;    // pictures decoding at the same time
-const COVER_KEEP = 240;  // scaled copies kept for scrolling back
+const COVER_KEEP = 140;  // scaled copies kept for scrolling back (LRU)
+const COVER_IDLE_MS = 30_000; // revoke kept blobs after Reverie stays closed this long
 const coverCache = new Map(); // "url|w|h" → object URL of the scaled copy (or the url itself)
+const coverInflight = new Map(); // "url|w|h" → in-flight Promise<string>
 const coverQueue = [];
 const coverWanted = new WeakSet(); // <img>s near the screen
 let coverRunning = 0;
+let coverCleanupTimer = null;
+let webpSupport = null;
+
+/** Cached once per session: WebKit (iPhone Safari, TauriTavern) cannot encode WebP. */
+function supportsWebP() {
+    if (webpSupport !== null) return webpSupport;
+    try {
+        const c = document.createElement('canvas');
+        c.width = c.height = 1;
+        webpSupport = c.toDataURL('image/webp').startsWith('data:image/webp');
+        c.width = c.height = 0;
+    } catch { webpSupport = false; }
+    return webpSupport;
+}
+
+/** Drop pending jobs and schedule revoking cached blobs once Reverie stays closed. */
+export function scheduleCoverCleanup() {
+    coverQueue.length = 0;
+    clearTimeout(coverCleanupTimer);
+    coverCleanupTimer = setTimeout(() => {
+        coverCleanupTimer = null;
+        if (ui.root) return; // reopened in the meantime
+        clearCoverCache();
+    }, COVER_IDLE_MS);
+}
+
+export function cancelCoverCleanup() {
+    clearTimeout(coverCleanupTimer);
+    coverCleanupTimer = null;
+}
+
+export function clearCoverCache() {
+    for (const v of coverCache.values()) {
+        if (v.startsWith('blob:')) URL.revokeObjectURL(v);
+    }
+    coverCache.clear();
+}
 
 /** The tile's size in device pixels, rounded so one copy serves tiles of nearly the same size. */
 function coverBox(img) {
@@ -32,16 +72,26 @@ function coverBox(img) {
     return { w: step(box?.clientWidth || 160), h: step(box?.clientHeight || 240) };
 }
 
+/** Show a cover image; returns true if served immediately from the scaled cover cache. */
 export function showCover(img) {
     const url = img.dataset.src;
-    if (!url || img.hasAttribute('src')) return;
+    if (!url || img.hasAttribute('src')) return img.classList.contains('cb_loaded');
     coverWanted.add(img);
     const { w, h } = coverBox(img);
-    const hit = coverCache.get(`${url}|${w}|${h}`);
+    const key = `${url}|${w}|${h}`;
+    const hit = coverCache.get(key);
     // already scaled once: no fade, it simply is there (no flicker on every redraw)
-    if (hit) { img.classList.add('cb_now'); img.src = hit; return; }
+    if (hit) {
+        // LRU touch: move to newest
+        coverCache.delete(key);
+        coverCache.set(key, hit);
+        img.classList.add('cb_now');
+        img.src = hit;
+        return true;
+    }
     if (!coverQueue.some(j => j.img === img)) coverQueue.push({ img, url, w, h });
     pumpCovers();
+    return false;
 }
 
 export function dropCover(img) {
@@ -73,46 +123,65 @@ function opaque(g, w, h) {
     } catch { return false; }
 }
 
-async function scaledCover(url, w, h) {
-    const key = `${url}|${w}|${h}`;
-    if (coverCache.has(key)) return coverCache.get(key);
-    let out = url;
-    const big = new Image();
-    try {
-        big.decoding = 'async';
-        big.src = url;
-        await big.decode();
-        const nw = big.naturalWidth, nh = big.naturalHeight;
-        const k = Math.max(w / nw, h / nh); // fill the tile, as object-fit: cover does
-        if (nw && nh && k < 0.8) {
-            const c = document.createElement('canvas');
-            c.width = Math.round(nw * k);
-            c.height = Math.round(nh * k);
-            const g = c.getContext('2d');
-            g.imageSmoothingQuality = 'high';
-            g.drawImage(big, 0, 0, c.width, c.height);
-            let blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.9));
-            // WebKit (every iPhone browser, TauriTavern) cannot write WebP and hands back a PNG,
-            // around ten times bigger: a few hundred kept copies came to ~100 MB of memory.
-            // A picture with no see-through part is kept as a JPEG instead.
-            if (blob && blob.type !== 'image/webp' && opaque(g, c.width, c.height)) {
-                blob = (await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88))) || blob;
-            }
-            c.width = c.height = 0;
-            if (blob) out = URL.createObjectURL(blob);
-        }
-    } catch { /* could not decode, or another site's picture: show it as it is */ }
-    big.removeAttribute('src'); // let the big decoded picture go
-    coverCache.set(key, out);
-    if (coverCache.size > COVER_KEEP) {
-        for (const [k, v] of coverCache) {
-            if (coverCache.size <= COVER_KEEP) break;
-            if (v.startsWith('blob:') && document.querySelector(`img[src="${CSS.escape(v)}"]`)) continue; // on screen
-            coverCache.delete(k);
-            if (v.startsWith('blob:')) URL.revokeObjectURL(v);
-        }
+function evictCovers() {
+    if (coverCache.size <= COVER_KEEP) return;
+    const onScreen = new Set();
+    for (const img of ui.root?.querySelectorAll('img.cb_full[src]') ?? []) onScreen.add(img.getAttribute('src'));
+    for (const [k, v] of coverCache) {
+        if (coverCache.size <= COVER_KEEP) break;
+        if (v.startsWith('blob:') && onScreen.has(v)) continue;
+        coverCache.delete(k);
+        if (v.startsWith('blob:')) URL.revokeObjectURL(v);
     }
-    return out;
+}
+
+function scaledCover(url, w, h) {
+    const key = `${url}|${w}|${h}`;
+    if (coverCache.has(key)) {
+        const val = coverCache.get(key);
+        coverCache.delete(key);
+        coverCache.set(key, val);
+        return Promise.resolve(val);
+    }
+    if (coverInflight.has(key)) return coverInflight.get(key);
+    const run = (async () => {
+        let out = url;
+        const big = new Image();
+        try {
+            big.decoding = 'async';
+            big.src = url;
+            await big.decode();
+            const nw = big.naturalWidth, nh = big.naturalHeight;
+            const k = Math.max(w / nw, h / nh); // fill the tile, as object-fit: cover does
+            if (nw && nh && k < 0.8) {
+                const c = document.createElement('canvas');
+                c.width = Math.round(nw * k);
+                c.height = Math.round(nh * k);
+                const webp = supportsWebP();
+                // On WebKit (no WebP encoder), readback checks alpha first so opaque portraits go
+                // straight to JPEG without wasting CPU encoding a large PNG first.
+                const g = c.getContext('2d', webp ? undefined : { willReadFrequently: true });
+                g.imageSmoothingQuality = 'high';
+                g.drawImage(big, 0, 0, c.width, c.height);
+                let blob;
+                if (webp) {
+                    blob = await new Promise(r => c.toBlob(r, 'image/webp', 0.9));
+                } else if (opaque(g, c.width, c.height)) {
+                    blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+                } else {
+                    blob = await new Promise(r => c.toBlob(r, 'image/png'));
+                }
+                c.width = c.height = 0;
+                if (blob) out = URL.createObjectURL(blob);
+            }
+        } catch { /* could not decode, or another site's picture: show it as it is */ }
+        big.removeAttribute('src'); // let the big decoded picture go
+        coverCache.set(key, out);
+        evictCovers();
+        return out;
+    })().finally(() => coverInflight.delete(key));
+    coverInflight.set(key, run);
+    return run;
 }
 
 let tagIndex = { list: null, map: new Map() };
@@ -196,8 +265,30 @@ function creditHtml(value, { icon = '', prefix = '', title = '', maxText = 40 } 
 
 /** Tags and creator, so the gallery search finds cards by them too. */
 export function cardSearchText(id) {
-    const m = cardMeta(id, { note: false });
-    return `${m.tags.map(t => t.name).join('\n')}\n${m.creator}`;
+    const bar = id.indexOf('|');
+    const type = id.slice(0, bar), entity = id.slice(bar + 1);
+    if (type === 'group') return tagsOf(entity, null).map(t => t.name).join('\n');
+    const ch = charOf(entity);
+    const creator = String(ch?.data?.creator ?? '').trim();
+    const tags = tagsOf(entity, ch).map(t => t.name).join('\n');
+    return creator ? `${tags}\n${creator}` : tags;
+}
+
+/** Cover-only metadata for grid tiles (skips tags, members, creator and creator's note). */
+function tileCoverMeta(card) {
+    if (card.type === 'group') {
+        const g = groupOf(card.entity);
+        const url = g?.avatar_url;
+        const own = url && /^(data:|https?:|\/)/.test(url) ? url : '';
+        if (own) return { full: own, thumb: own, collage: null, fav: card.fav || isFav(g) };
+        const members = (g?.members || []).slice(0, 4).map(a => charOf(a)).filter(Boolean);
+        return {
+            full: '', thumb: '',
+            collage: members.map(ch => ({ full: fullAvatar(ch.avatar), thumb: thumb('avatar', ch.avatar) })),
+            fav: card.fav || isFav(g),
+        };
+    }
+    return { full: fullAvatar(card.entity), thumb: thumb('avatar', card.entity), collage: null, fav: card.fav };
 }
 
 const isFav = x => x?.fav === true || x?.fav === 'true';
@@ -384,6 +475,7 @@ export function closeCard() {
     ui.page = want;
     ui.card = null;
     ui.render();
+    ui.ensureTile(from);
     list.scrollTop = moved ? 0 : ui.gridTop;
     const tile = list.querySelector(`.cb_tile[data-card="${CSS.escape(from)}"]`);
     if (tile) {
@@ -405,6 +497,7 @@ export function setGallerySize(size) {
     saveSettings();
     ui.animate = atTop;
     ui.render();
+    if (first && !atTop) ui.ensureTile(first.dataset.card);
     const again = first && list.querySelector(`.cb_tile[data-card="${CSS.escape(first.dataset.card)}"]`);
     if (atTop || !again) list.scrollTop = 0;
     else list.scrollTop += again.getBoundingClientRect().top - list.getBoundingClientRect().top - 8;
@@ -442,6 +535,17 @@ export function zoomCover(id) {
     requestAnimationFrame(() => el.classList.add('cb_in'));
 }
 
+/** Show a cover container's images; skip blurred thumb when the scaled cover is already cached. */
+function revealCoverContainer(container) {
+    for (const img of container.querySelectorAll('img.cb_full')) {
+        const hit = showCover(img);
+        if (!hit) {
+            const thumbImg = img.previousElementSibling;
+            if (thumbImg?.matches('img.cb_thumb[data-src]:not([src])')) thumbImg.src = thumbImg.dataset.src;
+        }
+    }
+}
+
 /** Drawing of the gallery; index.js mixes these into ui (this = ui). */
 export const galleryUi = {
 
@@ -458,9 +562,8 @@ export const galleryUi = {
         return img(m.full, m.thumb);
     },
 
-    tileHtml(card, i) {
-        const m = cardMeta(card.id, { note: false });
-        const cur = currentKey();
+    tileHtml(card, i, cur = currentKey()) {
+        const m = tileCoverMeta(card);
         const isOpen = card.chats.some(c => c.key === cur);
         const sel = this.selecting && this.selCards.has(card.id);
         // before the first list arrives, "no chats yet" would be a false alarm: say it is loading
@@ -471,7 +574,7 @@ export const galleryUi = {
         return `<div class="cb_tile${isOpen ? ' cb_isopen' : ''}${card.unread ? ' cb_unread' : ''}${sel ? ' cb_selected' : ''}${card.count || unknown ? '' : ' rv_fresh'}" data-card="${esc(card.id)}" role="button" tabindex="0"${i < 40 ? ` data-a style="--i:${i}"` : ''} aria-label="${esc(card.name)} · ${card.count ? `${card.count} แชท` : none}">
             <div class="cb_cover">${this.coverHtml(m)}</div>
             <div class="cb_tiletop">
-                ${this.selecting ? '<span class="rv_tcheck"><i class="fa-solid fa-check"></i></span>' : ''}
+                <span class="rv_tcheck"><i class="fa-solid fa-check"></i></span>
                 ${m.fav ? '<span class="cb_tmark" title="ตัวละครโปรด"><i class="fa-solid fa-star"></i></span>' : ''}
                 ${card.pinned ? '<span class="cb_tmark" title="มีแชทที่ปักหมุด"><i class="fa-solid fa-thumbtack"></i></span>' : ''}
                 ${card.type === 'group' ? '<span class="cb_tmark" title="กลุ่ม"><i class="fa-solid fa-users"></i></span>' : ''}
@@ -483,6 +586,47 @@ export const galleryUi = {
                 <span>${isOpen ? '<em>เปิดอยู่</em> · ' : ''}${sub}</span>
             </div>
         </div>`;
+    },
+
+    /** Append the next chunk of gallery tiles (or enough to include `minCount`), watching only newly added tiles. */
+    moreTiles(minCount = 0) {
+        const list = this.root?.querySelector('.cb_list');
+        const grid = list?.querySelector('.cb_grid');
+        if (!grid) return;
+        list.querySelector('.cb_tilesentinel')?.remove();
+        const slice = this.tileSlice || [];
+        const from = this.tileShown || 0;
+        const target = Math.max(from + GALLERY_CHUNK, minCount);
+        const to = Math.min(slice.length, target);
+        if (to > from) {
+            const cur = currentKey();
+            const html = [];
+            for (let i = from; i < to; i++) html.push(this.tileHtml(slice[i], i, cur));
+            const before = grid.children.length;
+            grid.insertAdjacentHTML('beforeend', html.join(''));
+            const added = [];
+            for (let i = before; i < grid.children.length; i++) added.push(grid.children[i]);
+            this.tileShown = to;
+            this.watchCovers(added);
+            watchTilesFx(list, from === 0 ? null : added);
+        }
+        if (this.tileShown < slice.length) {
+            const sentinel = document.createElement('div');
+            sentinel.className = 'cb_sentinel cb_tilesentinel';
+            list.append(sentinel);
+            this.tileObserver ??= new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) this.moreTiles(); }, { root: list, rootMargin: '800px' });
+            this.tileObserver.observe(sentinel);
+        } else if (!list.querySelector('.rv_pager')) {
+            const pager = this.pagerHtml();
+            if (pager) list.insertAdjacentHTML('beforeend', pager);
+        }
+    },
+
+    /** Make sure the tile for `cardId` (if on the current page) has been appended to the grid. */
+    ensureTile(cardId) {
+        if (!cardId || !this.tileSlice?.length) return;
+        const idx = this.tileSlice.findIndex(x => x.id === cardId);
+        if (idx >= 0 && idx >= (this.tileShown || 0)) this.moreTiles(idx + 12);
     },
 
     cardHtml(card) {
@@ -545,8 +689,7 @@ export const galleryUi = {
     showHero() {
         const hero = this.root?.querySelector('.cb_heroimg');
         if (!hero) return;
-        for (const t of hero.querySelectorAll('img.cb_thumb[data-src]:not([src])')) t.src = t.dataset.src;
-        for (const img of hero.querySelectorAll('img.cb_full')) showCover(img);
+        revealCoverContainer(hero);
     },
 
     /** Show "อ่านต่อ" only when the note is longer than its folded height. */
@@ -564,21 +707,20 @@ export const galleryUi = {
      * Pictures load only near the screen, a few at a time, scaled to the tile (coverQueue),
      * and are let go further away, so a long gallery stays light.
      */
-    watchCovers() {
+    watchCovers(tiles = null) {
         const list = this.root.querySelector('.cb_list');
         this.imgObserver ??= new IntersectionObserver(es => {
             for (const x of es) {
                 if (x.isIntersecting) {
-                    for (const t of x.target.querySelectorAll('img.cb_thumb[data-src]:not([src])')) t.src = t.dataset.src;
+                    revealCoverContainer(x.target);
                 } else {
                     // the small blurred picture goes too: one per card ever scrolled past added up
                     for (const t of x.target.querySelectorAll('img.cb_thumb[data-src][src]')) t.removeAttribute('src');
-                }
-                for (const img of x.target.querySelectorAll('img.cb_full')) {
-                    if (x.isIntersecting) showCover(img); else dropCover(img);
+                    for (const img of x.target.querySelectorAll('img.cb_full')) dropCover(img);
                 }
             }
         }, { root: list, rootMargin: '400px 0px' });
-        list.querySelectorAll('.cb_tile').forEach(t => this.imgObserver.observe(t));
+        const nodes = tiles ?? list.querySelectorAll('.cb_tile');
+        for (const t of nodes) this.imgObserver.observe(t);
     },
 };

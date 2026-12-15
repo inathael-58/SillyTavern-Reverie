@@ -372,9 +372,7 @@
     letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--cb-muted);
-    background: color-mix(in srgb, var(--cb-panel) 86%, transparent);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: var(--cb-solid);
 }
 .cb_section .cb_sec_icon { width: 18px; text-align: center; color: var(--cb-accent); }
 .cb_sec_title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1345,6 +1343,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     border-radius: var(--rv-r);
     overflow: hidden;
     isolation: isolate;
+    contain: layout style;
     cursor: pointer;
     background: var(--cb-faint);
     box-shadow: 0 10px 24px -14px var(--cb-shadow), 0 0 0 1px var(--cb-line);
@@ -1768,8 +1767,10 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
    makes the picture bigger. Off with Reduce Motion.
    --mx / --my (where the light is) and --rx / --ry (tilt) are set by fx.js. */
 .cb_tile, .cb_heroimg { --mx: 50%; --my: 50%; --rx: 0deg; --ry: 0deg; }
-.cb_tile::before, .cb_tile::after,
-.cb_heroimg::before, .cb_heroimg::after {
+/* Pseudo-elements and blend/mask layers exist only while a cover is active or fading out (.rv_fx),
+   so idle tiles in a long gallery allocate no extra layers. */
+:is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, .rv_play, [data-gyro])::before,
+:is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, .rv_play, [data-gyro])::after {
     content: '';
     position: absolute;
     inset: 0;
@@ -1799,9 +1800,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 .cb_root .cb_tile.cb_selected.rv_live { box-shadow: 0 0 0 3px var(--cb-accent), 0 18px 34px -14px var(--cb-accent); }
 
 /* แสงวาบ: a band of light sweeps across once */
-[data-hover="glint"] :is(.cb_tile, .cb_heroimg)::after {
-    /* drawn only while it runs: a blending layer on every card of a long gallery all the time cost
-       memory for nothing (the band sits on the clear part of the gradient at both ends anyway) */
+[data-hover="glint"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, .rv_play, [data-gyro])::after {
     opacity: 0;
     background: linear-gradient(115deg, transparent 34%, rgba(255, 255, 255, 0.07) 42%, rgba(255, 255, 255, 0.4) 48%, rgba(255, 255, 255, 0.1) 53%, transparent 62%) no-repeat;
     background-size: 300% 100%;
@@ -1814,7 +1813,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 
 /* ฟอยล์รุ้ง: a holographic shimmer where the light falls. Only around the light, and faint, so the
    card keeps its own colours (a foil over the whole card turned a red coat green). */
-[data-hover="holo"] :is(.cb_tile, .cb_heroimg)::after {
+[data-hover="holo"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::after {
     transition: opacity 0.35s;
     mix-blend-mode: color-dodge;
     background: repeating-linear-gradient(115deg, #ff5f9e 0%, #ffd36e 8%, #6effc6 16%, #6ec8ff 24%, #c78bff 32%, #ff5f9e 40%);
@@ -1824,7 +1823,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     -webkit-mask-image: radial-gradient(circle at var(--mx) var(--my), #000 0, transparent 55%);
     mask-image: radial-gradient(circle at var(--mx) var(--my), #000 0, transparent 55%);
 }
-[data-hover="holo"] :is(.cb_tile, .cb_heroimg)::before {
+[data-hover="holo"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::before {
     transition: opacity 0.35s;
     mix-blend-mode: soft-light;
     background: radial-gradient(circle at var(--mx) var(--my), rgba(255, 255, 255, 0.55), transparent 42%);
@@ -1839,9 +1838,9 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 }
 
 /* สปอตไลต์: the picture dims a little, a soft light moves over it */
-[data-hover="spot"] :is(.cb_tile .cb_cover, .cb_heroimg > img, .cb_heroimg .cb_tcollage) { transition: filter 0.35s; }
+[data-hover="spot"] :is(.cb_tile:is(.rv_fx, .rv_live) .cb_cover, .cb_heroimg:is(.rv_fx, .rv_live) > img, .cb_heroimg:is(.rv_fx, .rv_live) .cb_tcollage) { transition: filter 0.35s; }
 [data-hover="spot"] :is(.cb_tile.rv_live .cb_cover, .cb_heroimg.rv_live > img, .cb_heroimg.rv_live .cb_tcollage) { filter: brightness(0.82); }
-[data-hover="spot"] :is(.cb_tile, .cb_heroimg)::after {
+[data-hover="spot"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::after {
     transition: opacity 0.3s;
     mix-blend-mode: screen;
     background: radial-gradient(circle 140px at var(--mx) var(--my), rgba(255, 240, 220, 0.28), transparent 70%);
@@ -1849,7 +1848,7 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
 [data-hover="spot"] :is(.cb_tile, .cb_heroimg).rv_live::after { opacity: 1; }
 
 /* ขอบเรืองแสง: a light in the accent colour runs around the edge */
-[data-hover="glow"] :is(.cb_tile, .cb_heroimg)::before {
+[data-hover="glow"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, .rv_play, [data-gyro])::before {
     z-index: 4;
     padding: 2px;
     transition: opacity 0.35s;
@@ -1867,8 +1866,8 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
    flash (pictures drawn once by fx.js: --rv-glitter-*). They show around the light, through random
    "catch" patches that slide as the light moves, so as the mouse moves or the phone tilts some flakes
    light up and others go out. Nothing moves on its own: held still, the glitter is still. */
-[data-hover="glitter"] :is(.cb_tile, .cb_heroimg)::after,
-[data-hover="glitter"] :is(.cb_tile, .cb_heroimg)::before {
+[data-hover="glitter"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::after,
+[data-hover="glitter"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::before {
     transition: opacity 0.35s;
     mix-blend-mode: screen;
     background-repeat: repeat;
@@ -1880,12 +1879,12 @@ body.cb_cardhold #rightNavHolder > .drawer-toggle { -webkit-user-select: none; u
     mask-position: 0 0, calc(var(--mx) * 1.8) calc(var(--my) * 1.4);
     mask-composite: intersect;
 }
-[data-hover="glitter"] :is(.cb_tile, .cb_heroimg)::after {
+[data-hover="glitter"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::after {
     background-image: var(--rv-glitter-fine, none);
     -webkit-mask-image: radial-gradient(circle at var(--mx) var(--my), #000 0, rgba(0, 0, 0, 0.7) 40%, rgba(0, 0, 0, 0.2) 85%), var(--rv-glitter-catch, linear-gradient(#000, #000));
     mask-image: radial-gradient(circle at var(--mx) var(--my), #000 0, rgba(0, 0, 0, 0.7) 40%, rgba(0, 0, 0, 0.2) 85%), var(--rv-glitter-catch, linear-gradient(#000, #000));
 }
-[data-hover="glitter"] :is(.cb_tile, .cb_heroimg)::before {
+[data-hover="glitter"] :is(.cb_tile, .cb_heroimg):is(.rv_fx, .rv_live, [data-gyro])::before {
     background-image: var(--rv-glitter-big, none);
     background-position: 97px 53px;
     -webkit-mask-position: 0 0, calc(var(--mx) * -1.3 + 40px) calc(var(--my) * -1.6 + 70px);
@@ -1989,7 +1988,7 @@ body.no-blur .cb_root :is(.cb_panel, .cb_section) { background: var(--cb-solid);
     .cb_root :is(.cb_menu, .cb_sheet) { backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
 html.cbp-pal .cb_root:not([data-scheme]) .cb_panel,
-.cb_root[data-scheme="dark"] .cb_panel { backdrop-filter: none; -webkit-backdrop-filter: none; }
+.cb_root:is([data-scheme="dark"], [data-scheme="light"]) .cb_panel { backdrop-filter: none; -webkit-backdrop-filter: none; }
 
 /* ================================================================ Reverie 2.0: library + card editor */
 
@@ -2008,7 +2007,7 @@ html.cbp-pal .cb_root:not([data-scheme]) .cb_panel,
     width: 26px;
     height: 26px;
     border-radius: 50%;
-    display: inline-flex;
+    display: none;
     align-items: center;
     justify-content: center;
     font-size: 0.7em;
@@ -2016,6 +2015,7 @@ html.cbp-pal .cb_root:not([data-scheme]) .cb_panel,
     background: rgba(12, 10, 18, 0.55);
     box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85) inset;
 }
+.cb_selecting .rv_tcheck { display: inline-flex; }
 .rv_tcheck.rv_nosel { opacity: 0.35; }
 .cb_tile.cb_selected { box-shadow: 0 0 0 3px var(--cb-accent), 0 14px 30px -14px var(--cb-accent); }
 .cb_tile.cb_selected .rv_tcheck { color: var(--cb-on-accent); background: var(--cb-accent); box-shadow: none; }

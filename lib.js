@@ -83,6 +83,7 @@ const JSON_KEY_RE = /"[^"\n]{1,48}"\s*:/g;
  * also one cut off at the end of the message.
  */
 function stripJson(t) {
+    if (!t.includes('{') && !t.includes('[')) return t;
     let out = '';
     for (let i = 0; i < t.length; i++) {
         const ch = t[i];
@@ -282,6 +283,7 @@ export function searchText(c) {
  */
 export function buildEntries(chats, { sort = 'recent', merge = true, query = '', filter = 'all', entity = null, persona = null, pins = {}, unreadOf = () => 0, stories: known = null } = {}) {
     const q = String(query ?? '').trim().toLowerCase();
+    const words = q ? q.split(/\s+/) : null;
     // `stories`: linkStories(chats) when the caller has it already (it is the slow part with many chats)
     const stories = known ?? linkStories(chats);
     const pinned = c => !!pins[c.key];
@@ -291,7 +293,10 @@ export function buildEntries(chats, { sort = 'recent', merge = true, query = '',
         if (entity && `${c.type}|${c.entity}` !== entity) return false;
         if (persona && c.persona !== persona) return false;
         if (filter === 'group' && c.type !== 'group') return false;
-        if (q && !q.split(/\s+/).every(w => searchText(c).includes(w))) return false;
+        if (words) {
+            const hay = searchText(c);
+            if (!words.every(w => hay.includes(w))) return false;
+        }
         return true;
     };
 
@@ -342,7 +347,8 @@ export function buildEntries(chats, { sort = 'recent', merge = true, query = '',
         out.push({ kind: 'section', id: 'pinned', title: 'ปักหมุด', count: pinnedUnits.length });
         out.push(...pinnedUnits.map(entry));
     }
-    const rest = units.filter(u => !pinnedUnits.includes(u)).sort(cmp);
+    const pinnedSet = pinnedUnits.length ? new Set(pinnedUnits) : null;
+    const rest = (pinnedSet ? units.filter(u => !pinnedSet.has(u)) : [...units]).sort(cmp);
     if (sort === 'character') {
         const groups = new Map();
         for (const u of rest) {
@@ -424,7 +430,10 @@ export function buildCards(chats, { sort = 'recent', query = '', filter = 'all',
     if (q) {
         const words = q.split(/\s+/);
         out = out.filter(x => {
-            const hay = `${x.name}\n${extraText(x.id) ?? ''}\n${x.chats.map(searchText).join('\n')}`.toLowerCase();
+            const base = `${x.name}\n${extraText(x.id) ?? ''}`.toLowerCase();
+            if (words.every(w => base.includes(w))) return true;
+            if (!x.chats.length) return false;
+            const hay = `${base}\n${x.chats.map(searchText).join('\n')}`;
             return words.every(w => hay.includes(w));
         });
     }

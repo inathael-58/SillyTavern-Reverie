@@ -19,12 +19,12 @@ import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
 import { buildCards, buildEntries, cardButtonAction, cleanPreview, clip, compareText, fileName, fullTime, chatSig, linkStories, mergeChats, pageEntries, pageRange, PAGE_SIZES, relTime, renameInMeta, toMs, windowSettled } from './lib.js';
 import {
     VERSION, LOG, BASE_URL, CACHE_KEY, SEEN_KEY, CHUNK, DEFAULTS, ctx, settings, saveSettings, esc, toast, wait, errText, lsGet, lsSet, loadChatCache, saveChatCache, cab, st,
-    charOf, charIndex, groupOf, thumb, personaName, personaOf, currentKey, isGenerating, data, post, clamp, ui, app,
+    beginRenderPass, charOf, charIndex, groupOf, thumb, personaName, personaOf, currentKey, isGenerating, data, post, clamp, ui, app,
     sheet, sheetConfirm, sheetPrompt, sheetPick,
 } from './core.js';
-import { galleryUi, cardSearchText, openCard, closeCard, setGallerySize, stepCard, zoomCover, galleryEntities, pickTags, startNewChat, bulkAvailable, handOffToBulk, updateFromFile } from './gallery.js';
+import { galleryUi, cardSearchText, openCard, closeCard, setGallerySize, stepCard, zoomCover, galleryEntities, pickTags, startNewChat, bulkAvailable, handOffToBulk, updateFromFile, scheduleCoverCleanup, cancelCoverCleanup } from './gallery.js';
 import { openEditor, editorOpen, closeEditor, closeEditorGuarded } from './editor.js';
-import { HOVERS, applyHover, askGyro, gyroSupported, hoverMode, resetScrollFx, syncGyro, watchTilesFx, wireCoverFx } from './fx.js';
+import { HOVERS, applyHover, askGyro, gyroSupported, hoverMode, resetScrollFx, stopScrollFx, syncGyro, watchTilesFx, wireCoverFx } from './fx.js';
 
 // ---------------------------------------------------------------- display regex
 //
@@ -100,7 +100,10 @@ function displayRegexer() {
 function storyOf(text, rx, opts) {
     const plain = cleanPreview(text, { keepLines: true });
     let hidden = plain;
-    try { hidden = cleanPreview(rx(text, opts), { keepLines: true }); } catch { /* a broken script */ }
+    try {
+        const after = rx(text, opts);
+        if (after !== text) hidden = cleanPreview(after, { keepLines: true });
+    } catch { /* a broken script */ }
     return hidden && hidden.length >= plain.length * 0.5 ? hidden : plain;
 }
 
@@ -318,7 +321,7 @@ let retryTimer = null;
  * Bring the list up to date (callers share the running load). `full`: read every chat again —
  * after a rename or a Clean Sync, where a quick refresh would miss chats that went away.
  */
-function reload({ full = false } = {}) {
+function reload({ full = false, background = false } = {}) {
     if (full) data.wantFull = true;
     if (data.loading) {
         // a full scan asked for during a quick one runs right after it
@@ -329,7 +332,8 @@ function reload({ full = false } = {}) {
         try {
             await cacheReady;
             await cardsLoaded();
-            const doFull = data.wantFull || !data.fullAt || !data.chats.length || Date.now() - data.fullAt > FULL_EVERY;
+            const staleFull = !background && Date.now() - data.fullAt > FULL_EVERY;
+            const doFull = data.wantFull || !data.fullAt || !data.chats.length || staleFull;
             data.wantFull = false;
             data.loadingFull = doFull;
             const r = await fetchChats(doFull);
@@ -390,8 +394,11 @@ const cacheReady = (async () => {
 // this one while the chat wasn't on screen.
 
 const seen = lsGet(SEEN_KEY, null) ?? { init: 0, map: {} };
+let seenRev = 0;
+let pinsRev = 0;
 let seenTimer = null;
 function saveSeen() {
+    seenRev++;
     clearTimeout(seenTimer);
     seenTimer = setTimeout(() => lsSet(SEEN_KEY, seen), 400);
 }
@@ -408,8 +415,8 @@ function baselineSeen() {
     saveSeen();
 }
 
-function unreadOf(c) {
-    if (c.key === currentKey()) return 0;
+function unreadOf(c, cur = currentKey()) {
+    if (c.key === cur) return 0;
     const s = seen.map[c.key];
     if (s === undefined) return seen.init && c.last > seen.init ? Math.max(1, c.count) : 0;
     return Math.max(0, c.count - s);
@@ -431,8 +438,10 @@ function markCurrentSeen() {
     updateLauncherBadge();
 }
 
-function totalUnread() {
-    return data.chats.reduce((n, c) => n + (unreadOf(c) > 0 ? 1 : 0), 0);
+function totalUnread(cur = currentKey()) {
+    let n = 0;
+    for (const c of data.chats) if (unreadOf(c, cur) > 0) n++;
+    return n;
 }
 
 // ---------------------------------------------------------------- reading / writing chat files
@@ -581,7 +590,7 @@ async function afterRename({ avatarId, groupId, oldFileName, newFileName } = {},
     const p = type === 'group' ? 'g' : 'c';
     const oldKey = `${p}:${entity}:${oldId}`, newKey = `${p}:${entity}:${newId}`;
     const s = settings();
-    if (s.pins[oldKey]) { s.pins[newKey] = s.pins[oldKey]; delete s.pins[oldKey]; saveSettings(); }
+    if (s.pins[oldKey]) { s.pins[newKey] = s.pins[oldKey]; delete s.pins[oldKey]; pinsRev++; saveSettings(); }
     if (seen.map[oldKey] !== undefined) { seen.map[newKey] = seen.map[oldKey]; delete seen.map[oldKey]; saveSeen(); }
     const item = data.byKey.get(oldKey);
     if (item) { data.byKey.delete(oldKey); item.key = newKey; item.chatId = newId; data.byKey.set(newKey, item); data.rev++; }
@@ -637,7 +646,7 @@ async function deleteChat(x) {
         }
     }
     const set = settings();
-    if (set.pins[x.key]) { delete set.pins[x.key]; saveSettings(); }
+    if (set.pins[x.key]) { delete set.pins[x.key]; pinsRev++; saveSettings(); }
     delete seen.map[x.key];
     saveSeen();
     setChats(data.chats.filter(c2 => c2.key !== x.key));
@@ -649,6 +658,7 @@ function togglePin(keys, on) {
     for (const k of keys) {
         if (on) s.pins[k] = Date.now(); else delete s.pins[k];
     }
+    pinsRev++;
     saveSettings();
 }
 
@@ -681,6 +691,7 @@ function importStPins() {
             if (key && !s.pins[key]) s.pins[key] = Date.now();
         }
     } catch (e) { console.warn(LOG, 'pins', e); }
+    pinsRev++;
     saveSettings();
 }
 
@@ -696,6 +707,23 @@ const VIEWS = [
 const SORTS = [['recent', 'ล่าสุด'], ['character', 'ตัวละคร'], ['added', 'เพิ่มล่าสุด'], ['name', 'ชื่อ'], ['size', 'ยาวสุด']];
 /** The sort that applies in the current view: each view lacks one of the sorts. */
 const sortFor = (s, gallery) => (gallery ? (s.sort === 'character' ? 'name' : s.sort) : (s.sort === 'added' ? 'recent' : s.sort));
+
+let ctrlCache = { key: '', unread: 0, groupChatsN: 0, pinsN: 0, personas: [] };
+function controlStats(cur, pins) {
+    const key = `${data.rev}|${seenRev}|${pinsRev}|${cur ?? ''}`;
+    if (ctrlCache.key === key) return ctrlCache;
+    let unread = 0, groupChatsN = 0, pinsN = 0;
+    const pMap = new Map();
+    for (const c of data.chats) {
+        if (unreadOf(c, cur) > 0) unread++;
+        if (c.type === 'group') groupChatsN++;
+        if (pins[c.key]) pinsN++;
+        if (c.persona && !pMap.has(c.persona)) pMap.set(c.persona, c.personaName);
+    }
+    const personas = [...pMap.entries()].sort((a, b) => compareText(a[1], b[1]));
+    ctrlCache = { key, unread, groupChatsN, pinsN, personas };
+    return ctrlCache;
+}
 
 Object.assign(ui, {
     root: null,
@@ -716,6 +744,10 @@ Object.assign(ui, {
     busy: false,
     // gallery
     cards: [],          // cards on the grid, in order (also prev / next on a card page)
+    allCardsN: 0,       // total characters + groups before gallery filters
+    tileSlice: [],      // cards on the current page of the grid
+    tileShown: 0,       // how many tiles of tileSlice have been appended
+    tileObserver: null,
     card: null,         // "type|entity" of the card page on screen, or null for the grid
     gridTop: 0,         // grid scroll position, restored on the way back
     noteOpen: false,    // creator's note shown in full
@@ -732,24 +764,30 @@ Object.assign(ui, {
 
     render() {
         if (!this.root) return;
+        beginRenderPass();
         const s = settings();
         const gallery = s.view === 'gallery';
+        const cur = currentKey();
+        const unreadCur = c => unreadOf(c, cur);
+        const prevPageKey = this.pageKey;
+        const prevTileShown = this.card ? 0 : this.tileShown;
         this.root.dataset.view = s.view;
         this.root.classList.toggle('cb_selecting', this.selecting);
-        const opts = { query: this.query, filter: this.filter, entity: this.entity, persona: this.persona, pins: s.pins, unreadOf };
+        const opts = { query: this.query, filter: this.filter, entity: this.entity, persona: this.persona, pins: s.pins, unreadOf: unreadCur };
         let card = null;
         if (gallery) {
             // every character and group, also those without a chat yet
             const entities = galleryEntities();
+            this.allCardsN = entities.length;
             this.cards = buildCards(data.chats, { ...opts, sort: sortFor(s, true), extraText: cardSearchText, entities, tags: s.galleryTags, fav: s.galleryFav });
             // the card page keeps the grid's page, so "back" lands where it was
             if (!this.card) this.turnTo('cards', this.cards.length, s);
             // A card page lists every chat of that card, whatever the grid is filtered by.
-            if (this.card) card = buildCards(data.chats, { entity: this.card, pins: s.pins, unreadOf, entities })[0] ?? null;
+            if (this.card) card = buildCards(data.chats, { entity: this.card, pins: s.pins, unreadOf: unreadCur, entities })[0] ?? null;
             if (!card) this.card = null;
             const chatSort = sortFor(s, false);
             this.entries = card
-                ? buildEntries(data.chats, { sort: chatSort === 'character' ? 'recent' : chatSort, merge: s.merge, entity: this.card, pins: s.pins, unreadOf, stories: linkInfo })
+                ? buildEntries(data.chats, { sort: chatSort === 'character' ? 'recent' : chatSort, merge: s.merge, entity: this.card, pins: s.pins, unreadOf: unreadCur, stories: linkInfo })
                 : [];
             this.shownN = card ? card.count : this.cards.reduce((n, x) => n + x.count, 0);
         } else {
@@ -763,12 +801,15 @@ Object.assign(ui, {
         }
         this.root.classList.toggle('cb_oncard', !!card);
         this.root.querySelector('.cb_cardnav').hidden = !card;
-        this.renderControls();
+        this.renderControls(cur);
         const list = this.root.querySelector('.cb_list');
         const top = list.scrollTop;
         this.observer?.disconnect();
         this.imgObserver?.disconnect();
+        this.tileObserver?.disconnect();
         this.shown = 0;
+        this.tileSlice = [];
+        this.tileShown = 0;
         list.replaceChildren();
         if (card) {
             list.innerHTML = this.cardHtml(card);
@@ -783,13 +824,14 @@ Object.assign(ui, {
             const pg = this.pageInfo;
             const r = pageRange(this.cards.length, s.pageCards, pg.page);
             const count = pg.pages > 1 ? `${r.from + 1}–${r.to} จาก ${this.cards.length.toLocaleString('th-TH')} การ์ด` : `${this.cards.length.toLocaleString('th-TH')} การ์ด`;
-            list.innerHTML = this.cards.length
-                ? `<div class="cb_gridbar"><span>${count}</span><div class="rv_pgtools">${this.pagerHtml(true)}<div class="cb_seg cb_gsize">${sizeBtn('large', 'fa-solid fa-table-cells-large', 'ภาพใหญ่')}${sizeBtn('compact', 'fa-solid fa-table-cells', 'กะทัดรัด — เห็นการ์ดได้มากขึ้น')}</div></div></div>
-                    <div class="cb_grid cb_g_${size}${anim}" style="--step:${size === 'compact' ? 12 : 28}ms">${this.cards.slice(r.from, r.to).map((x, i) => this.tileHtml(x, i)).join('')}</div>
-                    ${this.pagerHtml()}`
-                : this.emptyHtml();
-            this.watchCovers();
-            watchTilesFx(list);
+            if (this.cards.length) {
+                list.innerHTML = `<div class="cb_gridbar"><span>${count}</span><div class="rv_pgtools">${this.pagerHtml(true)}<div class="cb_seg cb_gsize">${sizeBtn('large', 'fa-solid fa-table-cells-large', 'ภาพใหญ่')}${sizeBtn('compact', 'fa-solid fa-table-cells', 'กะทัดรัด — เห็นการ์ดได้มากขึ้น')}</div></div></div>
+                    <div class="cb_grid cb_g_${size}${anim}" style="--step:${size === 'compact' ? 12 : 28}ms"></div>`;
+                this.tileSlice = this.cards.slice(r.from, r.to);
+                this.moreTiles(this.pageKey === prevPageKey ? prevTileShown : 0);
+            } else {
+                list.innerHTML = this.emptyHtml();
+            }
         } else if (!this.entries.length) {
             list.innerHTML = this.emptyHtml();
         } else {
@@ -864,6 +906,7 @@ Object.assign(ui, {
         list.querySelector('.cb_sentinel')?.remove();
         const from = this.shown;
         const to = Math.min(this.entries.length, from + CHUNK);
+        const cur = currentKey();
         let collapsedSection = null;
         // A folded character section hides its rows even across chunk boundaries.
         for (let i = from - 1; i >= 0; i--) {
@@ -877,7 +920,7 @@ Object.assign(ui, {
                 collapsedSection = this.collapsed.has(e.id) ? e.id : null;
                 html.push(this.sectionHtml(e));
             } else if (!collapsedSection) {
-                html.push(this.rowHtml(e));
+                html.push(this.rowHtml(e, cur));
             }
         }
         // the list's last rows end with the pager (on the card page the list is that card's chats: no pages)
@@ -891,6 +934,16 @@ Object.assign(ui, {
             this.observer ??= new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) this.more(); }, { root: list, rootMargin: '600px' });
             this.observer.observe(sentinel);
         }
+    },
+
+    /** Redraw a single chat row in place (expanding story parts, loading history) without rebuilding the list. */
+    updateRow(key) {
+        if (!this.root) return false;
+        const el = this.root.querySelector(`.cb_row[data-key="${CSS.escape(key)}"]`);
+        const entry = this.entries.find(e => e.kind === 'chat' && e.chat.key === key);
+        if (!el || !entry) return false;
+        el.outerHTML = this.rowHtml(entry, currentKey());
+        return true;
     },
 
     sectionHtml(e) {
@@ -915,10 +968,9 @@ Object.assign(ui, {
         return `<div class="${cls}"><img src="${esc(thumb('avatar', c.entity))}" alt="" loading="lazy" decoding="async"></div>`;
     },
 
-    rowHtml(e) {
+    rowHtml(e, cur = currentKey()) {
         const c = e.chat;
         const s = settings();
-        const cur = currentKey();
         const isOpen = c.key === cur || e.story?.parts.some(p => p.key === cur);
         const persona = personaOf(c);
         const part = e.part?.part > 1 || e.story ? e.part?.part : 0;
@@ -986,7 +1038,7 @@ Object.assign(ui, {
         const more = short ? `<button class="cb_partchip cb_partsbtn${this.expanded.has(head.key) ? ' cb_on' : ''}" data-parts="1" title="ทุกตอน (${parts.length})">${hidden ? `+${hidden}` : '<i class="fa-solid fa-link"></i>'}</button>` : '';
         return `<div class="cb_parts${short ? ' cb_parts_inline' : ''}">${more}${shown.map(p => {
             const pp = linkInfo.get(p.key)?.part ?? 1;
-            const u = unreadOf(p);
+            const u = unreadOf(p, cur);
             return `<button class="cb_partchip${p.key === head.key ? ' cb_on' : ''}${p.key === cur ? ' cb_cur' : ''}" data-open="${esc(p.key)}" title="ตอน ${pp}: ${esc(p.chatId)} · ${p.count} ข้อความ · ${esc(relTime(p.last))}">${short ? '' : 'ตอน '}${pp}${u ? `<b>+${u}</b>` : ''}</button>`;
         }).join(short ? '' : '<i class="fa-solid fa-angle-right cb_partsep"></i>')}</div>`;
     },
@@ -995,7 +1047,7 @@ Object.assign(ui, {
     partsListHtml(parts, cur) {
         return `<div class="cb_partlist">${[...parts].reverse().map(p => {
             const pp = linkInfo.get(p.key)?.part ?? 1;
-            const u = unreadOf(p);
+            const u = unreadOf(p, cur);
             return `<button class="cb_partrow${p.key === cur ? ' cb_cur' : ''}" data-open="${esc(p.key)}">
                 <span class="cb_pnum">${pp}</span>
                 <span class="cb_pmain"><b>${esc(p.chatId)}</b><small>${p.count} ข้อความ · ${esc(relTime(p.last))}${p.key === cur ? ' · เปิดอยู่' : ''}</small></span>
@@ -1019,7 +1071,7 @@ Object.assign(ui, {
         return `<div class="cb_history">${h.map(m => `<div class="cb_hmsg${m.user ? ' cb_huser' : ''}"><b>${esc(m.name)}</b><span>${esc(m.text)}</span></div>`).join('')}</div>`;
     },
 
-    renderControls() {
+    renderControls(cur = currentKey()) {
         const r = this.root;
         const s = settings();
         const gallery = s.view === 'gallery';
@@ -1033,13 +1085,13 @@ Object.assign(ui, {
         const cardsMode = gallery && !this.card;
         sel.title = cardsMode ? 'เลือกหลายการ์ด' : 'เลือกหลายแชท';
         r.querySelectorAll('.cb_view [data-view]').forEach(b => b.classList.toggle('cb_on', b.dataset.view === s.view));
-        const unread = totalUnread();
-        const groupsN = gallery ? (ctx().groups || []).length : data.chats.filter(c => c.type === 'group').length;
-        const pinsN = data.chats.filter(c => s.pins[c.key]).length;
-        const cur = currentKey();
+        const stats = controlStats(cur, s.pins);
+        const unread = stats.unread;
+        const groupsN = gallery ? (ctx().groups || []).length : stats.groupChatsN;
+        const pinsN = stats.pinsN;
         const curChat = cur && data.byKey.get(cur);
         const ent = this.entity ? data.chats.find(c => `${c.type}|${c.entity}` === this.entity) : null;
-        const personas = [...new Map(data.chats.filter(c => c.persona).map(c => [c.persona, c.personaName])).entries()].sort((a, b) => compareText(a[1], b[1]));
+        const personas = stats.personas;
         const chip = (id, label, n, icon) => `<button class="cb_chip${this.filter === id ? ' cb_on' : ''}" data-filter="${id}">${icon ? `<i class="${icon}"></i>` : ''}${label}${n ? `<span>${n}</span>` : ''}</button>`;
         r.querySelector('.cb_chips').innerHTML = [
             chip('all', 'ทั้งหมด', 0),
@@ -1057,7 +1109,7 @@ Object.assign(ui, {
         r.querySelector('.cb_title b').textContent = gallery ? 'การ์ด' : 'แชท';
         r.querySelector('.cb_title > i').className = gallery ? 'fa-solid fa-id-card' : 'fa-solid fa-comments';
         if (gallery && !this.card) {
-            const all = galleryEntities().length;
+            const all = this.allCardsN;
             r.querySelector('.cb_total').textContent = this.cards.length === all ? `${all}` : `${this.cards.length}/${all}`;
         } else {
             r.querySelector('.cb_total').textContent = shownChats === data.chats.length || !data.chats.length ? `${data.chats.length}` : `${shownChats}/${data.chats.length}`;
@@ -1238,9 +1290,12 @@ async function runDiagnostics() {
     return lines.join('\n');
 }
 
+let syncTimer = null;
+
 function openBrowser() {
     diag('open');
     if (ui.root) { ui.root.querySelector('.cb_search')?.focus(); return; }
+    cancelCoverCleanup();
     ui.openedAt = Date.now();
     ui.query = '';
     ui.animate = true;
@@ -1297,6 +1352,8 @@ function openBrowser() {
     // effects on covers: cards play again as they scroll in (the motion sensors are asked for when a card page opens)
     resetScrollFx();
     syncGyro();
+    clearInterval(syncTimer);
+    syncTimer = setInterval(() => { if (ui.root) ui.renderSync(); }, 2000);
     // Visible first, then filled: if drawing fails the panel still shows (with its close button) and says why.
     requestAnimationFrame(() => root.classList.add('cb_in'));
     try {
@@ -1321,15 +1378,24 @@ function closeBrowser() {
     diag(`close ${Date.now() - (ui.openedAt || 0)}ms หลังเปิด · ${(new Error().stack || '').split('\n').slice(1, 4).map(x => x.trim()).join(' < ')}`);
     closeEditor();      // its unsaved edits stay as a draft
     ui.root = null;
+    clearInterval(syncTimer);
+    syncTimer = null;
+    stopScrollFx();
     syncGyro();
+    scheduleCoverCleanup();
     ui.query = '';      // the next open starts with an empty search box, so no hidden filter is left behind
     ui.observer?.disconnect();
     ui.observer = null;
     ui.imgObserver?.disconnect();
     ui.imgObserver = null;
+    ui.tileObserver?.disconnect();
+    ui.tileObserver = null;
+    ui.tileSlice = [];
+    ui.tileShown = 0;
     ui.card = null;
     ui.selecting = false;
     ui.selected.clear();
+    ui.selCards.clear();
     ui.history.clear();
     window.visualViewport?.removeEventListener('resize', fitViewportSoon);
     window.visualViewport?.removeEventListener('scroll', fitViewport);
@@ -1542,7 +1608,7 @@ function wireBrowser(root) {
         const c = chatFromRow(row);
         if (!c) return;
         if (t.closest('.cb_more')) { e.stopPropagation(); openMenu(c, t.closest('.cb_more')); return; }
-        if (t.closest('[data-parts]')) { if (ui.expanded.has(c.key)) ui.expanded.delete(c.key); else ui.expanded.add(c.key); ui.render(); return; }
+        if (t.closest('[data-parts]')) { if (ui.expanded.has(c.key)) ui.expanded.delete(c.key); else ui.expanded.add(c.key); if (!ui.updateRow(c.key)) ui.render(); return; }
         if (t.closest('[data-hist]')) { loadHistory(c); return; }
         const part = t.closest('[data-open]');
         if (part) { if (!ui.selecting) doOpen(data.byKey.get(part.dataset.open)); return; }
@@ -1577,28 +1643,47 @@ function wireBrowser(root) {
 
     // Phones: the search, sort and filter rows fold away while scrolling down and come back on the way up.
     const small = matchMedia('(max-width: 600px)');
-    let lastY = 0, foldLock = 0;
+    let lastY = 0, foldLock = 0, scrollRaf = 0;
     list.addEventListener('scroll', () => {
-        const y = list.scrollTop;
-        if (performance.now() < foldLock) { lastY = y; return; }  // the list just changed height: not the user
-        const d = y - lastY;
-        if (y > 8 && Math.abs(d) < 12) return;   // small moves add up until they count
-        lastY = y;
-        const fold = small.matches && y > 8 && d > 0 && document.activeElement !== search
-            && list.scrollHeight - list.clientHeight > 240; // not worth it for a short list
-        if (fold === root.classList.contains('cb_headfold')) return;
-        root.classList.toggle('cb_headfold', fold);
-        foldLock = performance.now() + 320;
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+            scrollRaf = 0;
+            if (!root.isConnected) return;
+            const y = list.scrollTop;
+            if (performance.now() < foldLock) { lastY = y; return; }  // the list just changed height: not the user
+            const d = y - lastY;
+            if (y > 8 && Math.abs(d) < 12) return;   // small moves add up until they count
+            lastY = y;
+            let fold = false;
+            if (small.matches && y > 8 && d > 0 && document.activeElement !== search) {
+                fold = list.scrollHeight - list.clientHeight > 240; // not worth it for a short list
+            }
+            if (fold === root.classList.contains('cb_headfold')) return;
+            root.classList.toggle('cb_headfold', fold);
+            foldLock = performance.now() + 320;
+        });
     }, { passive: true });
     search.addEventListener('focus', () => root.classList.remove('cb_headfold'));
     small.addEventListener?.('change', () => { if (!small.matches) root.classList.remove('cb_headfold'); });
 
-    // Full covers fade in over their thumbnail once loaded; the blurred thumbnail under it then stops being drawn.
+    // Full covers fade in over their thumbnail once loaded; the blurred thumbnail under it is then freed.
     list.addEventListener('load', e => {
-        if (!e.target.matches?.('img.cb_full')) return;
-        e.target.classList.add('cb_loaded');
-        const under = e.target.previousElementSibling;
-        if (under?.matches('img.cb_thumb')) under.classList.add('cb_under');
+        const img = e.target;
+        if (!img.matches?.('img.cb_full')) return;
+        img.classList.add('cb_loaded');
+        const under = img.previousElementSibling;
+        if (under?.matches('img.cb_thumb')) {
+            under.classList.add('cb_under');
+            if (img.classList.contains('cb_now')) {
+                under.removeAttribute('src');
+            } else {
+                setTimeout(() => {
+                    if (img.isConnected && img.classList.contains('cb_loaded') && under.classList.contains('cb_under')) {
+                        under.removeAttribute('src');
+                    }
+                }, 400);
+            }
+        }
     }, true);
     list.addEventListener('error', e => { if (e.target.matches?.('img.cb_full') && e.target.hasAttribute('src')) e.target.classList.add('cb_failed'); }, true);
 
@@ -1690,9 +1775,14 @@ async function doOpen(c) {
 
 function setSelecting(on) {
     ui.selecting = on;
-    if (!on) { ui.selected.clear(); ui.selCards.clear(); }
+    if (!on) {
+        ui.selected.clear();
+        ui.selCards.clear();
+        ui.root?.querySelectorAll('.cb_selected').forEach(el => el.classList.remove('cb_selected'));
+    }
+    ui.root?.classList.toggle('cb_selecting', on);
     ui.root?.querySelector('.cb_selectbtn')?.classList.toggle('cb_on', on);
-    ui.render();
+    ui.renderSelbar();
 }
 
 function toggleSelect(key) {
@@ -1715,6 +1805,7 @@ async function bulk(action) {
         for (const c of list) markSeen(c.key, c.count);
         const cards = ui.selCards.size;
         setSelecting(false);
+        ui.render();
         updateLauncherBadge();
         toast.ok(`อ่านแล้ว ${list.length.toLocaleString('th-TH')} แชท จาก ${cards.toLocaleString('th-TH')} การ์ด`);
         return;
@@ -1728,8 +1819,8 @@ async function bulk(action) {
     const list = [...ui.selected].map(k => data.byKey.get(k)).filter(Boolean);
     if (action === 'done') { setSelecting(false); return; }
     if (!list.length) return;
-    if (action === 'pin' || action === 'unpin') { togglePin(list.map(c => c.key), action === 'pin'); setSelecting(false); return; }
-    if (action === 'read') { for (const c of list) markSeen(c.key, c.count); setSelecting(false); updateLauncherBadge(); return; }
+    if (action === 'pin' || action === 'unpin') { togglePin(list.map(c => c.key), action === 'pin'); setSelecting(false); ui.render(); return; }
+    if (action === 'read') { for (const c of list) markSeen(c.key, c.count); setSelecting(false); ui.render(); updateLauncherBadge(); return; }
     if (action === 'delete') {
         const total = list.reduce((n, c) => n + c.count, 0);
         const ok = await sheetConfirm({
@@ -1745,6 +1836,7 @@ async function bulk(action) {
         }
         toast.ok(`ลบแล้ว ${done} แชท`);
         setSelecting(false);
+        ui.render();
     }
 }
 
@@ -1911,7 +2003,7 @@ async function pickPrev(c) {
 
 async function loadHistory(c) {
     ui.history.set(c.key, 'loading');
-    ui.render();
+    if (!ui.updateRow(c.key)) ui.render();
     try {
         const arr = await readChat(c);
         const all = arr.filter(m => m && 'mes' in m);
@@ -1928,7 +2020,7 @@ async function loadHistory(c) {
     } catch (e) {
         ui.history.set(c.key, `โหลดไม่สำเร็จ: ${errText(e)}`);
     }
-    ui.render();
+    if (!ui.updateRow(c.key)) ui.render();
 }
 
 // ---------------------------------------------------------------- export
@@ -2488,9 +2580,14 @@ function renderLauncher() {
     el.addEventListener('pointercancel', end);
     if (!renderLauncher.wired) {
         renderLauncher.wired = true;
+        let vvRaf = 0;
+        const onVvScroll = () => {
+            if (vvRaf || !settings().launcher) return;
+            vvRaf = requestAnimationFrame(() => { vvRaf = 0; placeLauncher(); });
+        };
         window.addEventListener('resize', placeLauncherSoon);
         window.visualViewport?.addEventListener('resize', placeLauncherSoon);
-        window.visualViewport?.addEventListener('scroll', () => placeLauncher());
+        window.visualViewport?.addEventListener('scroll', onVvScroll);
         document.addEventListener('focusin', placeLauncherSoon);
         document.addEventListener('focusout', placeLauncherSoon);
     }
@@ -2612,15 +2709,18 @@ function onCardMenu(e) {
 }
 
 function wireCardButton() {
-    document.body.classList.toggle('cb_cardhold', cardMode() !== 'off');
-    if (wireCardButton.done) return;
-    wireCardButton.done = true;
-    document.addEventListener('pointerdown', onCardDown, true);
-    document.addEventListener('pointermove', onCardMove, true);
-    document.addEventListener('pointerup', onCardUp, true);
-    document.addEventListener('pointercancel', onCardUp, true);
-    document.addEventListener('click', onCardClick, true);
-    document.addEventListener('contextmenu', onCardMenu, true);
+    const on = cardMode() !== 'off';
+    document.body.classList.toggle('cb_cardhold', on);
+    if (on === !!wireCardButton.wired) return;
+    wireCardButton.wired = on;
+    const fn = on ? 'addEventListener' : 'removeEventListener';
+    document[fn]('pointerdown', onCardDown, true);
+    document[fn]('pointermove', onCardMove, true);
+    document[fn]('pointerup', onCardUp, true);
+    document[fn]('pointercancel', onCardUp, true);
+    document[fn]('click', onCardClick, true);
+    document[fn]('contextmenu', onCardMenu, true);
+    if (!on) { clearTimeout(cardHold?.timer); cardHold = null; cardEatClick = false; }
 }
 
 function addWandItem() {
@@ -3049,6 +3149,10 @@ function registerCommand() {
 // ---------------------------------------------------------------- events
 
 let refreshTimer = null;
+const badgeVisible = () => {
+    const s = settings();
+    return (s.launcher && look().badge) || (s.topbar && topLook().badge);
+};
 /**
  * Something changed on the server: refresh quietly. Closed browser: only when `background`
  * (a sync brought chats in — the launcher's unread count should show it); otherwise on next open.
@@ -3057,7 +3161,7 @@ function staleSoon(delay = 800, { background = false, full = false } = {}) {
     clearTimeout(refreshTimer);
     if (full) data.wantFull = true; // also on the next open, if the browser is closed now
     if (!ui.root && !background) return;
-    refreshTimer = setTimeout(() => reload(), ui.root ? delay : Math.max(delay, 3000));
+    refreshTimer = setTimeout(() => reload({ background: !ui.root }), ui.root ? delay : Math.max(delay, 3000));
 }
 
 /** A chat deleted in SillyTavern: off the list now (a quick refresh cannot see a file that is gone). */
@@ -3100,11 +3204,11 @@ function wireEvents() {
         if (Array.isArray(removed) && removed.length) dropKeys(removed.map(r => String(r?.key ?? r)));
         staleSoon(300, { background: true });
     });
-    // Keep the Sync button's state live while the panel is open.
-    setInterval(() => { if (ui.root) ui.renderSync(); }, 2000);
-    // Back in the app after a while: recount unread for the launcher badge.
+    // Back in the app after a while: recount unread for the launcher badge (only if a badge is shown or the panel is open).
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && Date.now() - data.at > 5 * 60_000) staleSoon(1500, { background: true });
+        if (document.visibilityState === 'visible' && Date.now() - data.at > 5 * 60_000 && (ui.root || badgeVisible())) {
+            staleSoon(1500, { background: true });
+        }
     });
     // Esc closes the topmost thing in the browser, wherever the focus is.
     document.addEventListener('keydown', e => {
@@ -3154,7 +3258,7 @@ async function init() {
     registerCommand();
     wireEvents();
     cacheReady.then(updateLauncherBadge);
-    setTimeout(() => { reload().catch(() => {}); }, 4000); // badge counts; after the app has settled
+    setTimeout(() => { if (!ui.root && badgeVisible()) reload({ background: true }).catch(() => {}); }, 4000); // badge counts; after the app has settled
     setTimeout(checkForNewVersion, 5000);
     console.log(LOG, 'loaded', VERSION);
 }

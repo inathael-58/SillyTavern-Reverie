@@ -47,16 +47,18 @@ export function applyHover(root = ui.root) {
     if (!root) return;
     root.dataset.hover = hoverMode();
     root.toggleAttribute('data-tilt', leans());
-    if (hoverMode() === 'glitter') glitterTextures();
+    if (hoverMode() === 'glitter') applyGlitterVars(root);
 }
 
 // ---------------------------------------------------------------- glitter textures
 //
 // Sparkles at random places, drawn once on a canvas and used as a picture. A CSS pattern of dots
 // repeats every few pixels, and the eye sees the rows (it looked like a grid). The same seed
-// every time, so a card looks the same on every visit.
+// every time, so a card looks the same on every visit. Kept as Blob URLs applied to ui.root
+// (not huge base64 data URIs on :root that inherit through all of SillyTavern).
 
-let glitterDone = false;
+let glitterPromise = null;
+let glitterVars = null;
 function seeded(seed) {
     return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
@@ -64,12 +66,23 @@ function texture(size, draw) {
     const c = document.createElement('canvas');
     c.width = c.height = size;
     draw(c.getContext('2d'), size);
-    return `url("${c.toDataURL('image/png')}")`;
+    return new Promise(resolve => {
+        c.toBlob(blob => {
+            c.width = c.height = 0;
+            resolve(blob ? `url("${URL.createObjectURL(blob)}")` : 'none');
+        }, 'image/png');
+    });
 }
-function glitterTextures() {
-    if (glitterDone || typeof document === 'undefined') return;
-    glitterDone = true;
-    try {
+function setGlitterVars(root, vars) {
+    if (!root || !vars) return;
+    root.style.setProperty('--rv-glitter-fine', vars.fine);
+    root.style.setProperty('--rv-glitter-big', vars.big);
+    root.style.setProperty('--rv-glitter-catch', vars.catchMask);
+}
+function applyGlitterVars(root) {
+    if (typeof document === 'undefined' || !root) return;
+    if (glitterVars) { setGlitterVars(root, glitterVars); return; }
+    glitterPromise ??= (async () => {
         const colors = ['255,255,255', '255,255,255', '255,226,150', '255,184,230', '170,238,255', '255,240,200'];
         // drawn at twice the size they are shown, so they stay crisp on phone screens
         const dot = (g, x, y, r, rgb, a = 1) => {
@@ -80,45 +93,44 @@ function glitterTextures() {
             g.fillStyle = grad;
             g.fillRect(x - r * 2.4, y - r * 2.4, r * 4.8, r * 4.8);
         };
-        const fine = texture(640, (g, n) => {
-            const rnd = seeded(7);
-            for (let i = 0; i < 420; i++) dot(g, rnd() * n, rnd() * n, 1 + rnd() * 1.8, colors[Math.floor(rnd() * colors.length)], 0.7 + rnd() * 0.3);
-        });
-        const big = texture(640, (g, n) => {
-            const rnd = seeded(23);
-            for (let i = 0; i < 26; i++) {
-                const x = rnd() * n, y = rnd() * n, r = 2.4 + rnd() * 2.2, rgb = colors[Math.floor(rnd() * colors.length)];
-                dot(g, x, y, r, rgb);
-                // a thin four-point flash, as light catches a flake
-                g.strokeStyle = `rgba(${rgb},0.75)`;
-                g.lineWidth = 1;
-                g.beginPath();
-                g.moveTo(x - r * 4, y); g.lineTo(x + r * 4, y);
-                g.moveTo(x, y - r * 4); g.lineTo(x, y + r * 4);
-                g.stroke();
-            }
-        });
-        // where the light catches: soft patches at random places; sliding it over the sparkles as
-        // the light moves makes some flakes light up and others go out
-        const catchMask = texture(320, (g, n) => {
-            const rnd = seeded(41);
-            for (let i = 0; i < 70; i++) {
-                const x = rnd() * n, y = rnd() * n, r = 10 + rnd() * 22;
-                const grad = g.createRadialGradient(x, y, 0, x, y, r);
-                grad.addColorStop(0, 'rgba(0,0,0,1)');
-                grad.addColorStop(0.6, 'rgba(0,0,0,0.8)');
-                grad.addColorStop(1, 'rgba(0,0,0,0)');
-                g.fillStyle = grad;
-                g.fillRect(x - r, y - r, r * 2, r * 2);
-            }
-        });
-        const s = document.documentElement.style;
-        s.setProperty('--rv-glitter-fine', fine);
-        s.setProperty('--rv-glitter-big', big);
-        s.setProperty('--rv-glitter-catch', catchMask);
-    } catch (e) {
-        console.warn(LOG, 'glitter', e);
-    }
+        const [fine, big, catchMask] = await Promise.all([
+            texture(640, (g, n) => {
+                const rnd = seeded(7);
+                for (let i = 0; i < 420; i++) dot(g, rnd() * n, rnd() * n, 1 + rnd() * 1.8, colors[Math.floor(rnd() * colors.length)], 0.7 + rnd() * 0.3);
+            }),
+            texture(640, (g, n) => {
+                const rnd = seeded(23);
+                for (let i = 0; i < 26; i++) {
+                    const x = rnd() * n, y = rnd() * n, r = 2.4 + rnd() * 2.2, rgb = colors[Math.floor(rnd() * colors.length)];
+                    dot(g, x, y, r, rgb);
+                    // a thin four-point flash, as light catches a flake
+                    g.strokeStyle = `rgba(${rgb},0.75)`;
+                    g.lineWidth = 1;
+                    g.beginPath();
+                    g.moveTo(x - r * 4, y); g.lineTo(x + r * 4, y);
+                    g.moveTo(x, y - r * 4); g.lineTo(x, y + r * 4);
+                    g.stroke();
+                }
+            }),
+            // where the light catches: soft patches at random places; sliding it over the sparkles as
+            // the light moves makes some flakes light up and others go out
+            texture(320, (g, n) => {
+                const rnd = seeded(41);
+                for (let i = 0; i < 70; i++) {
+                    const x = rnd() * n, y = rnd() * n, r = 10 + rnd() * 22;
+                    const grad = g.createRadialGradient(x, y, 0, x, y, r);
+                    grad.addColorStop(0, 'rgba(0,0,0,1)');
+                    grad.addColorStop(0.6, 'rgba(0,0,0,0.8)');
+                    grad.addColorStop(1, 'rgba(0,0,0,0)');
+                    g.fillStyle = grad;
+                    g.fillRect(x - r, y - r, r * 2, r * 2);
+                }
+            }),
+        ]);
+        glitterVars = { fine, big, catchMask };
+        return glitterVars;
+    })().catch(e => { glitterPromise = null; console.warn(LOG, 'glitter', e); return null; });
+    glitterPromise.then(vars => { if (vars && root.isConnected) setGlitterVars(root, vars); });
 }
 const reduced = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 const COVER = '.cb_tile, .cb_heroimg';
@@ -137,14 +149,27 @@ function settle(el) {
 }
 
 /**
- * Switch the effect off. The light fades out where it is: its place is reset only once it has faded
- * (style.css fades it in about 0.35 s). Resetting at once made it jump to the middle while fading.
+ * Switch the effect off. The light fades out where it is: its place and its FX layer (rv_fx) are
+ * cleared only once it has faded (style.css fades it in about 0.35 s). Keeping rv_fx off idle
+ * tiles avoids extra pseudo-elements and blend/mask layers across a long gallery.
  */
 const fading = new WeakMap();
+function armFx(el) {
+    clearTimeout(fading.get(el));
+    if (!el.classList.contains('rv_fx')) {
+        el.classList.add('rv_fx');
+        void el.offsetWidth; // start ::before/::after at their resting state before .rv_live transitions them
+    }
+}
 function fadeOut(el) {
     el.classList.remove('rv_live');
     clearTimeout(fading.get(el));
-    fading.set(el, setTimeout(() => { if (!el.classList.contains('rv_live')) settle(el); }, 500));
+    fading.set(el, setTimeout(() => {
+        if (!el.classList.contains('rv_live') && !el.classList.contains('rv_play') && !el.dataset.gyro) {
+            el.classList.remove('rv_fx');
+            settle(el);
+        }
+    }, 500));
 }
 
 // ---------------------------------------------------------------- mouse
@@ -155,7 +180,7 @@ export function wireCoverFx(list) {
     list.addEventListener('pointerover', e => {
         if (e.pointerType !== 'mouse' || hoverMode() === 'none') return;
         const el = e.target.closest?.(COVER);
-        if (el && !el.contains(e.relatedTarget)) { el.dataset.mouse = '1'; el.classList.add('rv_live'); }
+        if (el && !el.contains(e.relatedTarget)) { el.dataset.mouse = '1'; armFx(el); el.classList.add('rv_live'); }
     }, { passive: true });
     list.addEventListener('pointerout', e => {
         if (e.pointerType !== 'mouse') return;
@@ -186,6 +211,7 @@ export function playCover(el) {
     if (!el?.isConnected || mode === 'none' || reduced() || el.dataset.playing) return;
     if (el.dataset.mouse) return; // the mouse is on it already
     el.dataset.playing = '1';
+    armFx(el);
     const done = () => {
         delete el.dataset.playing;
         el.classList.remove('rv_play');
@@ -231,18 +257,29 @@ let queue = [];
 let pumping = 0;
 let io = null;
 
-/** A newly opened browser plays every card again as it scrolls in. */
-export function resetScrollFx() {
-    played = new Set();
+/** Stop observing tiles and drop any queued scroll-in animations (called on close). */
+export function stopScrollFx() {
+    io?.disconnect();
+    io = null;
+    clearTimeout(pumping);
+    pumping = 0;
     queue = [];
 }
 
+/** A newly opened browser plays every card again as it scrolls in. */
+export function resetScrollFx() {
+    played = new Set();
+    stopScrollFx();
+}
+
 /** Gallery grid drawn: each card runs the effect once when most of it is on screen, one after another. */
-export function watchTilesFx(list) {
-    io?.disconnect();
-    io = null;
+export function watchTilesFx(list, tiles = null) {
+    if (!tiles) {
+        io?.disconnect();
+        io = null;
+    }
     if (!settings().hoverScroll || hoverMode() === 'none' || reduced() || typeof IntersectionObserver !== 'function') return;
-    io = new IntersectionObserver(entries => {
+    io ??= new IntersectionObserver(entries => {
         for (const x of entries) {
             if (!x.isIntersecting) continue;
             io.unobserve(x.target);
@@ -253,7 +290,8 @@ export function watchTilesFx(list) {
         }
         pump();
     }, { root: list, threshold: 0.6 });
-    list.querySelectorAll('.cb_tile').forEach(t => io.observe(t));
+    const nodes = tiles ?? list.querySelectorAll('.cb_tile');
+    for (const t of nodes) io.observe(t);
 }
 function pump() {
     if (pumping || !queue.length) return;
@@ -321,6 +359,7 @@ function applyGyro() {
     y = base.sy;
     if (el.dataset.playing) return;
     el.dataset.gyro = '1';
+    armFx(el);
     el.classList.add('rv_live');
     setLight(el, 0.5 + clamp((x - base.x) / 50, -0.5, 0.5), 0.5 + clamp((y - base.y) / 50, -0.5, 0.5));
 }
