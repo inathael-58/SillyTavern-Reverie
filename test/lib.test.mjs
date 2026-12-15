@@ -329,3 +329,33 @@ test('buildCards and buildEntries multi-word search across name, extraText and c
     assert.deepEqual(all.filter(e => e.kind === 'chat').map(e => e.chat.key), ['c:b.png:c2', 'c:a.png:c1']);
 });
 
+test('blurPixels smooths edges without darkening borders and boosts saturation', async () => {
+    const { blurPixels } = await import('../lib.js');
+    // constant colour stays identical everywhere (clamped edges never darken)
+    const solid = new Uint8ClampedArray(8 * 8 * 4);
+    for (let i = 0; i < solid.length; i += 4) { solid[i] = 100; solid[i + 1] = 140; solid[i + 2] = 180; solid[i + 3] = 255; }
+    blurPixels(solid, 8, 8, { radius: 2, passes: 3, sat: 1 });
+    assert.deepEqual([...solid.slice(0, 4)], [100, 140, 180, 255]);
+    assert.deepEqual([...solid.slice(-4)], [100, 140, 180, 255]);
+
+    // sharp vertical split (0 on left, 255 on right) becomes a smooth ramp
+    const split = new Uint8ClampedArray(16 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 16; x++) {
+            const i = (y * 16 + x) * 4;
+            const v = x < 8 ? 0 : 255;
+            split[i] = split[i + 1] = split[i + 2] = v; split[i + 3] = 255;
+        }
+    }
+    blurPixels(split, 16, 4, { radius: 2, passes: 3, sat: 1 });
+    const row = Array.from({ length: 16 }, (_, x) => split[x * 4]);
+    assert.ok(row[6] > 20 && row[6] < row[7] && row[7] < row[8] && row[8] < row[9] && row[9] < 235);
+
+    // saturation boost increases chroma on coloured pixels while keeping neutral grey intact
+    const col = new Uint8ClampedArray([200, 100, 100, 255, 120, 120, 120, 255]);
+    blurPixels(col, 2, 1, { radius: 0, passes: 0, sat: 1.35 });
+    assert.ok(col[0] > 200 && col[1] < 100);
+    assert.deepEqual([...col.slice(4, 8)], [120, 120, 120, 255]);
+});
+
+

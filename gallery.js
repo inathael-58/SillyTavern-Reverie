@@ -4,7 +4,7 @@
  */
 
 import { ctx, settings, saveSettings, esc, toast, errText, st, charOf, charIndex, groupOf, thumb, currentKey, isGenerating, data, ui, app, sheet, fullAvatar, chatsUnknown } from './core.js';
-import { addedAt, fullTime, noteText, relTime, tagCounts } from './lib.js';
+import { addedAt, blurPixels, fullTime, noteText, relTime, tagCounts } from './lib.js';
 import { askGyro, playCardPage, watchTilesFx } from './fx.js';
 
 // ---------------------------------------------------------------- gallery cards
@@ -20,9 +20,12 @@ import { askGyro, playCardPage, watchTilesFx } from './fx.js';
 export const GALLERY_CHUNK = 48; // tiles rendered at a time when a page has many cards
 const COVER_JOBS = 3;    // pictures decoding at the same time
 const COVER_KEEP = 140;  // scaled copies kept for scrolling back (LRU)
+const HERO_BG_KEEP = 32; // tiny pre-blurred hero backgrounds kept for swiping back
 const COVER_IDLE_MS = 30_000; // revoke kept blobs after Reverie stays closed this long
 const coverCache = new Map(); // "url|w|h" → object URL of the scaled copy (or the url itself)
 const coverInflight = new Map(); // "url|w|h" → in-flight Promise<string>
+const heroBgCache = new Map(); // url → { src, preblurred }
+const heroBgInflight = new Map(); // url → in-flight Promise<{ src, preblurred }>
 const coverQueue = [];
 const coverWanted = new WeakSet(); // <img>s near the screen
 let coverRunning = 0;
@@ -62,6 +65,63 @@ export function clearCoverCache() {
         if (v.startsWith('blob:')) URL.revokeObjectURL(v);
     }
     coverCache.clear();
+    for (const v of heroBgCache.values()) {
+        if (v.src?.startsWith('blob:')) URL.revokeObjectURL(v.src);
+    }
+    heroBgCache.clear();
+}
+
+/**
+ * Tiny pre-blurred hero background (~48×72 JPEG, ~1.5 KB): stays soft on iPhone Safari /
+ * TauriTavern even where WebKit drops CSS filter:blur() on masked images or no-blur overrides it,
+ * and avoids allocating a huge Retina blur backing store.
+ */
+function blurredHeroBg(url) {
+    if (!url) return Promise.resolve({ src: '', preblurred: false });
+    if (heroBgCache.has(url)) {
+        const hit = heroBgCache.get(url);
+        heroBgCache.delete(url);
+        heroBgCache.set(url, hit);
+        return Promise.resolve(hit);
+    }
+    if (heroBgInflight.has(url)) return heroBgInflight.get(url);
+    const run = (async () => {
+        let out = { src: url, preblurred: false };
+        const img = new Image();
+        try {
+            img.decoding = 'async';
+            img.src = url;
+            await img.decode();
+            const nw = img.naturalWidth, nh = img.naturalHeight;
+            if (nw && nh) {
+                const w = 48, h = 72;
+                const c = document.createElement('canvas');
+                c.width = w; c.height = h;
+                const g = c.getContext('2d', { willReadFrequently: true });
+                // crop like object-fit: cover; object-position: center 18%
+                const k = Math.max(w / nw, h / nh);
+                const dw = nw * k, dh = nh * k;
+                g.imageSmoothingQuality = 'high';
+                g.drawImage(img, (w - dw) / 2, (h - dh) * 0.18, dw, dh);
+                const px = g.getImageData(0, 0, w, h);
+                blurPixels(px.data, w, h, { radius: 4, passes: 3, sat: 1.35 });
+                g.putImageData(px, 0, 0);
+                const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+                c.width = c.height = 0;
+                if (blob) out = { src: URL.createObjectURL(blob), preblurred: true };
+            }
+        } catch { /* cross-origin or decode error: fall back to CSS blur */ }
+        img.removeAttribute('src');
+        heroBgCache.set(url, out);
+        if (heroBgCache.size > HERO_BG_KEEP) {
+            const [oldKey, oldVal] = heroBgCache.entries().next().value;
+            heroBgCache.delete(oldKey);
+            if (oldVal.src?.startsWith('blob:')) URL.revokeObjectURL(oldVal.src);
+        }
+        return out;
+    })().finally(() => heroBgInflight.delete(url));
+    heroBgInflight.set(url, run);
+    return run;
 }
 
 /** The tile's size in device pixels, rounded so one copy serves tiles of nearly the same size. */
@@ -641,14 +701,20 @@ export const galleryUi = {
         // No chats on the list for this card while the list is still being read: it may have some.
         // Say so (with the spinner) instead of "no chats yet", which looked like the chats were lost.
         const checking = !card.count && (chatsUnknown() || !!data.loading);
+        const heroBlur = !!settings().heroBgBlur;
+        const bgUrl = m.thumb || m.collage?.[0]?.thumb || m.full || '';
+        const cachedBg = heroBlur && bgUrl ? heroBgCache.get(bgUrl) : null;
+        const heroBgHtml = heroBlur && bgUrl
+            ? `<div class="cb_herobgwrap"><img class="cb_herobg${cachedBg ? `${cachedBg.preblurred ? '' : ' cb_herobg_css'} cb_herobg_ready` : ''}" ${cachedBg ? `src="${esc(cachedBg.src)}"` : `data-src="${esc(bgUrl)}"`} alt="" aria-hidden="true" decoding="async"></div>`
+            : '';
         // back / position / prev-next sit under the header, outside the scrolling list
         this.root.querySelector('.cb_cardnav').innerHTML = `
                 <button class="cb_back" data-back="1"><i class="fa-solid fa-chevron-left"></i><span>การ์ดทั้งหมด</span></button>
                 <span class="cb_cardpos">${i >= 0 ? `${i + 1} / ${this.cards.length}` : ''}</span>
                 ${step(-1, prev)}${step(1, next)}`;
         return `<div class="cb_card" data-cardpage="${esc(card.id)}">
-            <div class="cb_hero">
-                <img class="cb_herobg" src="${esc(m.thumb || m.collage?.[0]?.thumb || m.full || '')}" alt="" aria-hidden="true" decoding="async">
+            <div class="cb_hero${heroBgHtml ? '' : ' rv_noherobg'}">
+                ${heroBgHtml}
                 <button class="cb_heroimg" data-zoom="1" title="ดูรูปเต็ม" aria-label="ดูรูปเต็ม">${this.coverHtml(m)}</button>
                 <div class="cb_heroinfo">
                     <h3>${m.fav ? '<i class="fa-solid fa-star cb_favstar" title="ตัวละครโปรด"></i>' : ''}${esc(card.name)}</h3>
@@ -688,8 +754,15 @@ export const galleryUi = {
      */
     showHero() {
         const hero = this.root?.querySelector('.cb_heroimg');
-        if (!hero) return;
-        revealCoverContainer(hero);
+        if (hero) revealCoverContainer(hero);
+        const bg = this.root?.querySelector('img.cb_herobg[data-src]:not([src])');
+        if (!bg) return;
+        blurredHeroBg(bg.dataset.src).then(({ src, preblurred }) => {
+            if (!bg.isConnected || !src) return;
+            if (!preblurred) bg.classList.add('cb_herobg_css');
+            bg.src = src;
+            bg.classList.add('cb_herobg_ready');
+        });
     },
 
     /** Show "อ่านต่อ" only when the note is longer than its folded height. */

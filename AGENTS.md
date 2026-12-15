@@ -1,6 +1,6 @@
 # Reverie — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Reverie` (public) · SillyTavern extension · version **2.9.6** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Reverie` (public) · SillyTavern extension · version **2.9.7** · default branch `main` · handoff written 2026-12-09.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -50,6 +50,7 @@ IndexedDB `reverie`. Chat metadata `chat_browser`, reads `main_chat`, `memory_hu
 
 ## Latest changes (newest first)
 
+- 2026-12-15 Option to toggle card-page hero background blur, plus tiny canvas pre-blur for reliable soft background on WebKit (2.9.7)
 - 2026-12-15 Performance pass across gallery, WebKit cover scaling, preview cleaning, targeted DOM updates, CSS FX layers and idle listeners (2.9.6)
 - 2026-12-11 Lighter on memory for TauriTavern and iPhone: scaled card-page cover, JPEG cover copies on WebKit, no idle blend or wasted blur layers (2.9.5)
 - 2026-11-29 Drop chats that Chat Auto Backup deletes by sync from the list (2.9.4)
