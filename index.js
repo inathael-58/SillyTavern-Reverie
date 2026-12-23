@@ -16,6 +16,7 @@
 import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
+import { elName, fixedBreakers } from './layout-diagnostics.js';
 import { buildCards, buildEntries, cardButtonAction, cleanPreview, clip, compareText, fileName, fullTime, chatSig, linkStories, mergeChats, pageEntries, pageRange, PAGE_SIZES, relTime, renameInMeta, toMs, windowSettled } from './lib.js';
 import {
     VERSION, LOG, BASE_URL, CACHE_KEY, SEEN_KEY, CHUNK, DEFAULTS, ctx, settings, saveSettings, esc, toast, wait, errText, lsGet, lsSet, loadChatCache, saveChatCache, cab, st,
@@ -1230,26 +1231,6 @@ window.addEventListener('unhandledrejection', e => {
     if (String(e.reason?.stack || '').includes(BASE_URL.href)) diag(`unhandled ${e.reason?.message ?? e.reason}`);
 });
 
-function elName(el) {
-    if (!el) return 'null';
-    const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
-    return `${el.tagName?.toLowerCase()}${el.id ? '#' + el.id : ''}${cls}`;
-}
-
-/** Ancestors whose style makes position:fixed follow them instead of the screen, or that hide everything. */
-function fixedBreakers(el) {
-    const out = [];
-    for (let n = el?.parentElement; n; n = n.parentElement) {
-        const cs = getComputedStyle(n);
-        const bad = ['transform', 'perspective', 'filter', 'backdropFilter', 'contain', 'willChange']
-            .filter(k => cs[k] && !['none', 'normal', 'auto', ''].includes(cs[k]))
-            .map(k => `${k}:${cs[k]}`);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') bad.push(`display:${cs.display} visibility:${cs.visibility} opacity:${cs.opacity}`);
-        if (bad.length) out.push(`${elName(n)} {${bad.join('; ')}}`);
-    }
-    return out;
-}
-
 /** Open the browser, measure what is really on screen, close it again, and return a report. */
 async function runDiagnostics() {
     const lines = [];
@@ -1281,7 +1262,7 @@ async function runDiagnostics() {
             const el = document.elementFromPoint(innerWidth / 2, innerHeight * fy);
             return `${Math.round(fy * 100)}%=${o.contains(el) ? 'แผง' : elName(el)}`;
         }).join(' · '));
-        const br = fixedBreakers(o);
+        const br = fixedBreakers(o, getComputedStyle);
         add('ตัวบัง fixed', br.length ? br.join(' | ') : 'ไม่มี');
     }
     add('log', '');
@@ -3237,7 +3218,7 @@ async function checkForNewVersion() {
         globalThis.toastr?.info(`ติดตั้ง v${remote} ไว้แล้ว แต่หน้านี้ยังรัน v${VERSION}<br>แตะเพื่อโหลดเวอร์ชันใหม่`, 'Reverie', {
             timeOut: 0, extendedTimeOut: 0, closeButton: true, escapeHtml: false,
             onclick: async () => {
-                await Promise.all(['index.js', 'core.js', 'gallery.js', 'editor.js', 'fx.js', 'lib.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f => fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
+                await Promise.all(['index.js', 'core.js', 'gallery.js', 'editor.js', 'fx.js', 'lib.js', 'theme-palette.js', 'night-palette.js', 'float-colors.js', 'layout-diagnostics.js', 'style.css', 'manifest.json'].map(f => fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
                 location.reload();
             },
         });
